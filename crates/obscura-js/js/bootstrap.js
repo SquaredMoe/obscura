@@ -6760,10 +6760,11 @@ class Document extends Node {
     return get ? Reflect.apply(get, this, []) : (globalThis.__documentReadyState__ || 'complete');
   }
   get currentScript() {
-    // Next.js / Turbopack chunk loader reads document.currentScript.src to
-    // derive its base path. page.rs sets __currentScriptNid before each
-    // <script> body runs and clears it after, mirroring real Chrome.
-    const nid = globalThis.__currentScriptNid;
+    if (this !== _document) {
+      const get = _documentRealmMember(this, 'currentScript');
+      return get ? Reflect.apply(get, this, []) : null;
+    }
+    const nid = globalThis.__currentScriptNid || +_dom('document_current_script');
     return nid ? _wrapEl(+nid) : null;
   }
   get hidden() { return false; }
@@ -7272,7 +7273,7 @@ class Document extends Node {
 // Shared by write and the final EOF flush. A nonnegative parent is a real node,
 // including document node 0; -1 denotes the running script's insertion point.
 function _insertWrittenNodes(doc, placements) {
-  var scriptNid = globalThis.__currentScriptNid || 0;
+  var scriptNid = globalThis.__currentScriptNid || +_dom('document_current_script') || 0;
   var after = null;
   if (scriptNid) {
     var anchorNid = doc._writeAnchorScript === scriptNid && doc._writeAnchorNid
@@ -17136,6 +17137,38 @@ globalThis.__ariaQuerySelector = function(root, selector) { return null; };
 globalThis.__ariaQuerySelectorAll = async function*(root, selector) { /* yields nothing */ };
 const _MAX_CANVAS_DIMENSION = 32767;
 const _MAX_CANVAS_PIXELS = 67108864;
+const _canvasBlendPixel = (buf, idx, r, g, b, alpha, multiply) => {
+  if (alpha === 0) return;
+  if (alpha === 1 && !multiply) {
+    buf[idx] = r; buf[idx+1] = g; buf[idx+2] = b; buf[idx+3] = 255;
+    return;
+  }
+  if (buf[idx+3] === 255) {
+    if (multiply) {
+      r *= buf[idx] / 255;
+      g *= buf[idx+1] / 255;
+      b *= buf[idx+2] / 255;
+    }
+    const inverseAlpha = 1 - alpha;
+    buf[idx] = Math.round(r * alpha + buf[idx] * inverseAlpha);
+    buf[idx+1] = Math.round(g * alpha + buf[idx+1] * inverseAlpha);
+    buf[idx+2] = Math.round(b * alpha + buf[idx+2] * inverseAlpha);
+    return;
+  }
+  const dstAlpha = buf[idx+3] / 255;
+  if (multiply) {
+    r *= 1 - dstAlpha + dstAlpha * buf[idx] / 255;
+    g *= 1 - dstAlpha + dstAlpha * buf[idx+1] / 255;
+    b *= 1 - dstAlpha + dstAlpha * buf[idx+2] / 255;
+  }
+  const dstWeight = dstAlpha * (1 - alpha);
+  const outAlpha = alpha + dstWeight;
+  // Canvas backing pixels and ImageData contain straight RGB, not premultiplied RGB.
+  buf[idx] = Math.round((r * alpha + buf[idx] * dstWeight) / outAlpha);
+  buf[idx+1] = Math.round((g * alpha + buf[idx+1] * dstWeight) / outAlpha);
+  buf[idx+2] = Math.round((b * alpha + buf[idx+2] * dstWeight) / outAlpha);
+  buf[idx+3] = Math.round(outAlpha * 255);
+};
 class _Canvas2D {
   constructor(canvas) {
     this.canvas = canvas;
@@ -17143,10 +17176,7 @@ class _Canvas2D {
     this._resizeFromCanvas();
   }
   _canvasDimension(name, fallback) {
-    const raw = this.canvas.getAttribute(name);
-    if (raw === null || raw === '') return fallback;
-    const parsed = Number.parseInt(raw, 10);
-    return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+    return _canvasDimension(this.canvas, name, fallback);
   }
   _resetDrawingState() {
     this.fillStyle = '#000000';
@@ -17200,35 +17230,42 @@ class _Canvas2D {
       if (hex.length === 6) return [parseInt(hex.slice(0,2),16),parseInt(hex.slice(2,4),16),parseInt(hex.slice(4,6),16),255];
       if (hex.length === 8) return [parseInt(hex.slice(0,2),16),parseInt(hex.slice(2,4),16),parseInt(hex.slice(4,6),16),parseInt(hex.slice(6,8),16)];
     }
-    const m = css.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
-    if (m) return [+m[1],+m[2],+m[3],m[4]!==undefined?Math.round(+m[4]*255):255];
+    const m = css.match(/^\s*rgba?\(\s*([+\-\d.e]+%?)\s*,\s*([+\-\d.e]+%?)\s*,\s*([+\-\d.e]+%?)\s*(?:,\s*([+\-\d.e]+%?)\s*)?\)\s*$/i);
+    if (m) {
+      const rgba = [0,0,0,255];
+      for (let i = 0; i < 4; i++) {
+        const value = m[i+1];
+        if (value === undefined) continue;
+        let number = +value;
+        if (number !== number && value.endsWith('%')) number = Number(value.slice(0, -1)) / 100 * 255;
+        else if (i === 3) number *= 255;
+        if (number !== number) return [0,0,0,255];
+        rgba[i] = Math.round(Math.min(255, Math.max(0, number)));
+      }
+      return rgba;
+    }
     const named = {red:[255,0,0,255],green:[0,128,0,255],blue:[0,0,255,255],white:[255,255,255,255],black:[0,0,0,255],yellow:[255,255,0,255],orange:[255,165,0,255],gray:[128,128,128,255],transparent:[0,0,0,0]};
     return named[css] || [0,0,0,255];
   }
   _setPixel(x, y, r, g, b, a) {
     x = Math.round(x); y = Math.round(y);
     if (x < 0 || x >= this._w || y < 0 || y >= this._h) return;
-    const idx = (y * this._w + x) * 4;
-    const alpha = (a / 255) * this.globalAlpha;
-    if (this.globalCompositeOperation === 'multiply') {
-      this._buf[idx+0] = Math.round((r/255) * (this._buf[idx+0]/255) * 255);
-      this._buf[idx+1] = Math.round((g/255) * (this._buf[idx+1]/255) * 255);
-      this._buf[idx+2] = Math.round((b/255) * (this._buf[idx+2]/255) * 255);
-      this._buf[idx+3] = Math.min(255, this._buf[idx+3] + Math.round(a * alpha));
-    } else {
-      this._buf[idx+0] = Math.round(r * alpha + this._buf[idx+0] * (1 - alpha));
-      this._buf[idx+1] = Math.round(g * alpha + this._buf[idx+1] * (1 - alpha));
-      this._buf[idx+2] = Math.round(b * alpha + this._buf[idx+2] * (1 - alpha));
-      this._buf[idx+3] = Math.min(255, Math.round(a * alpha + this._buf[idx+3] * (1 - alpha)));
-    }
+    _canvasBlendPixel(this._buf, (y * this._w + x) * 4, r, g, b, (a / 255) * this.globalAlpha,
+      this.globalCompositeOperation === 'multiply');
   }
   fillRect(x, y, w, h) {
-    const style = this._resolvePaint(this.fillStyle);
+    const paint = this.fillStyle;
+    const style = this._resolvePaint(paint);
     x=Math.round(x); y=Math.round(y); w=Math.round(w); h=Math.round(h);
+    const solid = typeof paint === 'string' ? style.at(0, 0) : null;
+    const globalAlpha = this.globalAlpha;
+    const sourceAlpha = solid ? (solid[3] / 255) * globalAlpha : 0;
+    const multiply = this.globalCompositeOperation === 'multiply';
     for (let py = Math.max(0,y); py < Math.min(this._h, y+h); py++) {
-      for (let px = Math.max(0,x); px < Math.min(this._w, x+w); px++) {
-        const c = style.at(px, py);
-        this._setPixel(px, py, c[0], c[1], c[2], c[3]);
+      let idx = (py * this._w + Math.max(0,x)) * 4;
+      for (let px = Math.max(0,x); px < Math.min(this._w, x+w); px++, idx+=4) {
+        const c = solid || style.at(px, py);
+        _canvasBlendPixel(this._buf, idx, c[0], c[1], c[2], solid ? sourceAlpha : (c[3] / 255) * globalAlpha, multiply);
       }
     }
     this._markPaintDamage();
@@ -17518,19 +17555,66 @@ class _Canvas2D {
   getContextAttributes() { return { alpha: true, desynchronized: false, colorSpace: "srgb", willReadFrequently: false }; }
 }
 
+const _canvasInstances = new WeakSet();
+const _canvasHas = WeakSet.prototype.has.bind(_canvasInstances);
+const _canvasAdd = WeakSet.prototype.add.bind(_canvasInstances);
+const _canvasApply = Reflect.apply;
+const _canvasGetAttribute = Element.prototype.getAttribute;
+const _canvasSetAttribute = Element.prototype.setAttribute;
+const _canvasBlob = Blob;
+const _canvasAtob = atob;
+const _canvasParseInt = Number.parseInt;
+
+function _canvasForeign(receiver, operation, args) {
+  const dispatch = _documentRealmMember(receiver, 'canvasOperation');
+  if (!dispatch) throw new TypeError('Illegal invocation');
+  return _canvasApply(dispatch, receiver, [operation, args]);
+}
+function _canvasParsedDimension(raw, fallback) {
+  if (raw === null || raw.length === 0) return fallback;
+  let index = 0, first = raw[index];
+  // HTML permits only ASCII whitespace; parseInt alone also accepts Unicode spaces.
+  while (first === ' ' || first === '\t' || first === '\n' || first === '\f' || first === '\r') {
+    if (++index === raw.length) return fallback;
+    first = raw[index];
+  }
+  if (first !== '+' && first !== '-' && !(first >= '0' && first <= '9')) return fallback;
+  const parsed = _canvasParseInt(raw, 10);
+  return parsed >= 0 && parsed <= 0x7fffffff ? parsed || 0 : fallback;
+}
+function _canvasDimension(canvas, name, fallback) {
+  return _canvasParsedDimension(_canvasApply(_canvasGetAttribute, canvas, [name]), fallback);
+}
+function _canvasSetDimension(canvas, name, value) {
+  value >>>= 0;
+  _canvasApply(_canvasSetAttribute, canvas, [name, String(value)]);
+  if (canvas._ctx) canvas._ctx._resizeFromCanvas();
+}
 class HTMLCanvasElement extends Element {
+  constructor(nid, token) {
+    if (token !== _htmlInterfaceToken) {
+      const entry = _customElementConstructionStack[_customElementConstructionStack.length - 1];
+      if (!entry || new.target !== entry.constructor || entry.constructed) throw new TypeError('Illegal constructor');
+    }
+    super(nid);
+    _canvasAdd(this);
+  }
   get width() {
-    const raw = this.getAttribute('width');
-    const parsed = raw === null ? 300 : Number.parseInt(raw, 10);
-    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 300;
+    if (!_canvasHas(this)) return _canvasForeign(this, 'getWidth', arguments);
+    return _canvasDimension(this, 'width', 300);
   }
-  set width(value) { this.setAttribute('width', Math.max(0, Number(value) || 0)); }
+  set width(value) {
+    if (!_canvasHas(this)) return _canvasForeign(this, 'setWidth', arguments);
+    _canvasSetDimension(this, 'width', value);
+  }
   get height() {
-    const raw = this.getAttribute('height');
-    const parsed = raw === null ? 150 : Number.parseInt(raw, 10);
-    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 150;
+    if (!_canvasHas(this)) return _canvasForeign(this, 'getHeight', arguments);
+    return _canvasDimension(this, 'height', 150);
   }
-  set height(value) { this.setAttribute('height', Math.max(0, Number(value) || 0)); }
+  set height(value) {
+    if (!_canvasHas(this)) return _canvasForeign(this, 'setHeight', arguments);
+    _canvasSetDimension(this, 'height', value);
+  }
   setAttribute(name, value) {
     super.setAttribute(name, value);
     const normalized = String(name).toLowerCase();
@@ -17547,42 +17631,91 @@ class HTMLCanvasElement extends Element {
   }
 }
 globalThis.HTMLCanvasElement = HTMLCanvasElement;
+Object.defineProperty(HTMLCanvasElement, 'length', {value: 0, configurable: true});
+Object.defineProperty(HTMLCanvasElement.prototype, Symbol.toStringTag, {value: 'HTMLCanvasElement', configurable: true});
 
-HTMLCanvasElement.prototype.getContext = function getContext(type) {
-  if (type === '2d') {
-    if (!this._ctx) {
-      try { this._ctx = new _Canvas2D(this); }
-      catch (_error) { return null; }
-    }
-    return this._ctx;
-  }
-  if (type === 'webgl' || type === 'experimental-webgl' || type === 'webgl2') {
-    // Context creation is allowed to fail, and that is the only truthful
-    // behavior until the renderer has a real WebGL backend. The former shim
-    // reported successful shader/program creation while every draw call was a
-    // no-op. Feature-detecting applications consequently selected their WebGL
-    // path, hid their HTML/image fallback, and produced a blank canvas.
-    return null;
-  }
-  return null;
-};
-HTMLCanvasElement.prototype.toDataURL = function(type) {
-  const ctx = this._ctx || this.getContext('2d');
+function _canvasDataURL(canvas) {
+  let ctx = canvas._ctx;
+  if (ctx && typeof ctx._snapshotForCanvas === 'function') ctx = ctx._snapshotForCanvas();
   if (ctx && ctx._buf) {
     if (ctx._w === 0 || ctx._h === 0) return 'data:,';
     return _encodePNG(ctx._w, ctx._h, ctx._buf);
   }
-  return 'data:,';
+  if (canvas._ctx) return 'data:,';
+  const width = _canvasDimension(canvas, 'width', 300);
+  const height = _canvasDimension(canvas, 'height', 150);
+  if (!width || !height || width > _MAX_CANVAS_DIMENSION || height > _MAX_CANVAS_DIMENSION
+      || width * height > _MAX_CANVAS_PIXELS) return 'data:,';
+  return _encodePNG(width, height, new Uint8ClampedArray(width * height * 4));
+}
+const _canvasOperations = {
+  getContext(type, options = undefined) {
+    if (!_canvasHas(this)) return _canvasForeign(this, 'getContext', arguments);
+    if (arguments.length < 1) throw new TypeError('Missing context identifier');
+    type = `${type}`;
+    if (options === null || typeof options !== 'object' && typeof options !== 'function') options = null;
+    if (type === '2d') {
+      if (this._ctx && !(this._ctx instanceof _Canvas2D)) return null;
+      if (!this._ctx) {
+        try { this._ctx = new _Canvas2D(this); }
+        catch (_error) { return null; }
+      }
+      return this._ctx;
+    }
+    if (type === 'webgl' || type === 'experimental-webgl') {
+      if (this._ctx) return this._ctx instanceof _Canvas2D ? null : this._ctx;
+      if (typeof __obscuraCreateWebGL === 'function') {
+        const context = __obscuraCreateWebGL(this, options);
+        if (context) this._ctx = context;
+        return context;
+      }
+    }
+    return null;
+  },
+  toDataURL(type = 'image/png', quality = undefined) {
+    if (!_canvasHas(this)) return _canvasForeign(this, 'toDataURL', arguments);
+    type = `${type}`;
+    return _canvasDataURL(this);
+  },
+  toBlob(callback, type = 'image/png', quality = undefined) {
+    if (!_canvasHas(this)) return _canvasForeign(this, 'toBlob', arguments);
+    if (arguments.length < 1 || typeof callback !== 'function') throw new TypeError('Expected a Blob callback');
+    type = `${type}`;
+    const url = _canvasDataURL(this);
+    let blob = null;
+    if (url.startsWith('data:image/png;base64,')) {
+      const binary = _canvasAtob(url.slice(url.indexOf(',') + 1));
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      blob = new _canvasBlob([bytes], {type: 'image/png'});
+    }
+    _scheduleAfter(0, () => {
+      try { _canvasApply(callback, undefined, [blob]); }
+      catch (error) { console.error('Canvas callback error:', error); }
+    });
+  },
 };
-HTMLCanvasElement.prototype.toBlob = function(cb, type, q) {
-  const url = this.toDataURL(type, q);
-  const comma = url.indexOf(',');
-  if (comma < 0 || !url.startsWith('data:image/')) { cb(null); return; }
-  const binary = atob(url.slice(comma + 1));
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  cb(new Blob([bytes], {type: String(type || 'image/png')}));
-};
+for (const name of ['getContext', 'toDataURL', 'toBlob']) {
+  Object.defineProperty(HTMLCanvasElement.prototype, name, {
+    value: _canvasOperations[name], writable: true, enumerable: true, configurable: true,
+  });
+}
+const _canvasDimensions = {};
+for (const name of ['width', 'height']) {
+  const descriptor = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, name);
+  Object.defineProperty(HTMLCanvasElement.prototype, name, {...descriptor, enumerable: true});
+  const title = name === 'width' ? 'Width' : 'Height';
+  _canvasDimensions['get' + title] = descriptor.get;
+  _canvasDimensions['set' + title] = descriptor.set;
+}
+function _canvasRealmDispatch(operation, args) {
+  if (!_canvasHas(this)) throw new TypeError('Illegal invocation');
+  const method = _canvasOperations[operation] || _canvasDimensions[operation];
+  if (typeof method !== 'function') throw new TypeError('Unknown canvas operation');
+  return _canvasApply(method, this, args);
+}
+/* NATIVE_WEBGL */
+
 Element.prototype.getBBox = function() { return { x: 0, y: 0, width: 0, height: 0 }; };
 Element.prototype.getComputedTextLength = function() { return 0; };
 Element.prototype.getExtentOfChar = function(ch) { return { x: 0, y: 0, width: 0, height: 0 }; };
@@ -19195,7 +19328,11 @@ if (typeof CanvasRenderingContext2D === 'undefined') {
 if (typeof OffscreenCanvas === 'undefined') {
   globalThis.OffscreenCanvas = class OffscreenCanvas {
     constructor(w, h) { this.width = w; this.height = h; }
-    getContext(type) { return globalThis.document?.createElement('canvas')?.getContext(type) || null; }
+    getContext(type) {
+      type = `${type}`;
+      if (type === 'webgl' || type === 'experimental-webgl' || type === 'webgl2') return null;
+      return globalThis.document?.createElement('canvas')?.getContext(type) || null;
+    }
     convertToBlob() { return Promise.resolve(new Blob([''])); }
     transferToImageBitmap() { return {}; }
   };
@@ -19838,7 +19975,7 @@ const _nativeElementClick = Element.prototype.click;
 const _nativeDocumentUrl = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(Document.prototype, 'URL').get);
 const _nativeNodeBaseUri = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(Node.prototype, 'baseURI').get);
 const _documentMembers = Object.freeze(Object.fromEntries([
-  ...['documentElement', 'head', 'body', 'URL', 'defaultView', 'readyState', 'compatMode', 'contentType', 'getElementById', 'querySelector', 'querySelectorAll', 'open', 'write', 'close', 'elementFromPoint', 'queryCommandSupported'].map(name => {
+  ...['documentElement', 'head', 'body', 'currentScript', 'URL', 'defaultView', 'readyState', 'compatMode', 'contentType', 'getElementById', 'querySelector', 'querySelectorAll', 'open', 'write', 'close', 'elementFromPoint', 'queryCommandSupported'].map(name => {
     const descriptor = Object.getOwnPropertyDescriptor(Document.prototype, name);
     return [name, descriptor.value || descriptor.get];
   }),
@@ -19854,6 +19991,7 @@ const _documentMembers = Object.freeze(Object.fromEntries([
   ['validateSelect', _validateSelectMember],
   ['optionIndex', _optionIndexMember],
   ['tableMember', _tableRealmDispatch],
+  ['canvasOperation', _canvasRealmDispatch],
   ['tableElementTag', _tableElementTagMember],
   ['domNodeReference', function() {
     const nid = this._nid;
@@ -19888,6 +20026,7 @@ globalThis.__obscura_init = (function(skipFrames) {
   // The host sets __obscura_frameId on a frame realm before calling this.
   _realmFrameId = globalThis.__obscura_frameId >>> 0;
   _realmContextId = __obscuraCore.ops.op_frame_context(_realmFrameId);
+  if (typeof __obscuraInitializeWebGL === 'function') __obscuraInitializeWebGL();
   _formCacheEpoch = null;
   _formOwnerSnapshots = new WeakMap();
   _formControlSnapshots = new WeakMap();
