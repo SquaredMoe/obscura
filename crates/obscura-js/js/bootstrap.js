@@ -342,7 +342,7 @@ Object.defineProperty(globalThis, '__obscura_hasPendingParserBlockingScripts', {
   enumerable: false,
   configurable: false,
 });
-function _decodeDataScriptUrl(url) {
+function _decodeDataScriptUrl(url, encoding) {
   const comma = url.indexOf(',');
   if (!url.startsWith('data:') || comma < 5) {
     throw new TypeError('Invalid dynamic script data URL');
@@ -361,7 +361,7 @@ function _decodeDataScriptUrl(url) {
     if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)) {
       throw new TypeError('Invalid dynamic script data URL base64');
     }
-    return new TextDecoder().decode(_base64ToUint8Array(encoded));
+    return new TextDecoder(encoding).decode(_base64ToUint8Array(encoded));
   }
 
   const bytes = [];
@@ -385,7 +385,7 @@ function _decodeDataScriptUrl(url) {
       for (let j = 0; j < encoded.length; j++) bytes.push(encoded[j]);
     }
   }
-  return new TextDecoder().decode(new Uint8Array(bytes));
+  return new TextDecoder(encoding).decode(new Uint8Array(bytes));
 }
 // A script element executes at most once.  The authoritative flag lives in
 // native per-document state so it survives wrapper churn, fragment parsing,
@@ -1531,6 +1531,9 @@ Object.defineProperty(globalThis, "scheduler", {
 // one message per task so every delivery gets its own microtask checkpoint.
 const _messagePortConstructionKey = {};
 const _messagePortState = new WeakMap();
+const _messagePortQueuePush = Function.prototype.call.bind(Array.prototype.push);
+const _messagePortQueueShift = Function.prototype.call.bind(Array.prototype.shift);
+const _messagePortQueueFilter = Function.prototype.call.bind(Array.prototype.filter);
 function _messagePortStateFor(port) {
   const state = _messagePortState.get(port);
   if (!state) throw new TypeError("Illegal invocation");
@@ -1573,7 +1576,8 @@ function _messagePortScheduleDelivery(port) {
     if (!current) return;
     current.messageDeliveryPending = false;
     if (current.closed || !current.messageQueueEnabled || !current.messageQueue.length) return;
-    const data = current.messageQueue.shift().data;
+    const queued = _messagePortQueueShift(current.messageQueue).data;
+    const data = current.crossRealm ? _structuredClone(queued, new Map(), true) : queued;
     const event = new MessageEvent("message", {
       data,
       origin: "",
@@ -1587,20 +1591,80 @@ function _messagePortScheduleDelivery(port) {
     const current = _messagePortState.get(port);
     if (!current) return;
     current.messageDeliveryPending = false;
-    current.messageQueue = current.messageQueue.filter(
+    current.messageQueue = _messagePortQueueFilter(current.messageQueue,
       entry => entry.generation !== deliveryGeneration);
     _messagePortScheduleDelivery(port);
   });
+}
+function _messagePortAdopt(state, port = new MessagePort(_messagePortConstructionKey)) {
+  _messagePortState.set(port, state);
+  if (state.entangled?.pendingTarget?.deref() === state) {
+    state.entangled.entangled = state;
+    state.entangled.pendingTarget = null;
+  }
+  state.ownerPort = port;
+  state.scheduleDelivery = () => {
+    const last = state.messageQueue[state.messageQueue.length - 1];
+    if (last) last.generation = _browserPostedTaskGeneration();
+    _messagePortScheduleDelivery(port);
+  };
+  state.pendingTransferToken = 0;
+  state.onmessage = null;
+  state.onmessageerror = null;
+  state.messageHandlerWrapper = null;
+  state.messageErrorHandlerWrapper = null;
+  state.messageQueueEnabled = false;
+  state.messageDeliveryPending = false;
+  const generation = _browserPostedTaskGeneration();
+  for (const entry of state.messageQueue) entry.generation = generation;
+  return port;
+}
+function _messagePortDetach(port, state) {
+  _messagePortState.set(port, {
+    closed: true, detached: true, entangled: null,
+    onmessage: null, onmessageerror: null,
+  });
+  state.ownerPort = null;
+  state.scheduleDelivery = null;
+  state.messageDeliveryPending = false;
+}
+function _messagePortTransferList(transfer) {
+  const ports = Array.from(transfer);
+  const states = [];
+  const indexes = new Map();
+  for (const port of ports) {
+    const state = _messagePortState.get(port);
+    if (!state || state.closed || state.detached || indexes.has(port)) {
+      throw new DOMException('The object could not be transferred.', 'DataCloneError');
+    }
+    indexes.set(port, states.length);
+    states.push(state);
+  }
+  return { ports, states, indexes };
+}
+function _messagePortValidateTransfer(prepared) {
+  for (let i = 0; i < prepared.ports.length; i++) {
+    const state = prepared.states[i];
+    if (_messagePortState.get(prepared.ports[i]) !== state || state.closed || state.detached) {
+      throw new DOMException('The object could not be transferred.', 'DataCloneError');
+    }
+  }
 }
 class MessagePort {
   constructor(key) {
     if (key !== _messagePortConstructionKey) throw new TypeError("Illegal constructor");
     _messagePortState.set(this, {
       entangled: null,
+      pendingTarget: null,
       messageQueue: [],
       messageQueueEnabled: false,
       messageDeliveryPending: false,
       closed: false,
+      detached: false,
+      ownerPort: this,
+      scheduleDelivery: null,
+      pendingTransferToken: 0,
+      crossRealm: false,
       onmessage: null,
       onmessageerror: null,
       messageHandlerWrapper: null,
@@ -1613,19 +1677,34 @@ class MessagePort {
     // prevents mutations after postMessage from changing the delivered value.
     let cloned;
     try {
+      if (options !== undefined) {
+        const transfers = Array.isArray(options) ? options : options?.transfer;
+        if (transfers !== undefined && Array.from(transfers).length) {
+          throw new DOMException('MessagePort transfer is not supported here.', 'DataCloneError');
+        }
+      }
       cloned = globalThis.structuredClone(message, options);
     } catch (error) {
       throw error;
     }
     const state = _messagePortStateFor(this);
-    const target = state.entangled;
-    const targetState = target && _messagePortState.get(target);
+    const targetState = state.entangled || state.pendingTarget?.deref();
+    if (targetState?.pendingTransferToken &&
+        !__obscuraCore.ops.op_frame_port_transfer_pending(targetState.pendingTransferToken)) {
+      targetState.closed = true;
+      targetState.messageQueue.length = 0;
+      targetState.pendingTransferToken = 0;
+      state.entangled = null;
+      state.pendingTarget = null;
+    }
     if (state.closed || !targetState || targetState.closed) return;
-    targetState.messageQueue.push({
+    if (targetState.pendingTransferToken && targetState.messageQueue.length >= 4096) return;
+    _messagePortQueuePush(targetState.messageQueue, {
       data: cloned,
       generation: _browserPostedTaskGeneration(),
     });
-    _messagePortScheduleDelivery(target);
+    if (targetState.scheduleDelivery) targetState.scheduleDelivery();
+    else if (targetState.ownerPort) _messagePortScheduleDelivery(targetState.ownerPort);
   }
   start() {
     const state = _messagePortStateFor(this);
@@ -1639,10 +1718,11 @@ class MessagePort {
     state.closed = true;
     state.messageQueue.length = 0;
     state.messageQueueEnabled = false;
-    const peer = state.entangled;
+    const peer = state.entangled || state.pendingTarget?.deref();
     state.entangled = null;
-    const peerState = peer && _messagePortState.get(peer);
-    if (peerState?.entangled === this) peerState.entangled = null;
+    if (peer?.entangled === state) peer.entangled = null;
+    if (peer?.pendingTarget?.deref() === state) peer.pendingTarget = null;
+    state.pendingTarget = null;
     // A previously scheduled task cannot be removed from the shared task
     // source, but it observes `closed` and therefore cannot dispatch.
   }
@@ -1680,8 +1760,8 @@ class MessageChannel {
   constructor() {
     this.port1 = new MessagePort(_messagePortConstructionKey);
     this.port2 = new MessagePort(_messagePortConstructionKey);
-    _messagePortStateFor(this.port1).entangled = this.port2;
-    _messagePortStateFor(this.port2).entangled = this.port1;
+    _messagePortStateFor(this.port1).entangled = _messagePortStateFor(this.port2);
+    _messagePortStateFor(this.port2).entangled = _messagePortStateFor(this.port1);
   }
 }
 globalThis.MessageChannel = MessageChannel;
@@ -5364,10 +5444,22 @@ class Element extends Node {
     const method = submission?.method || 'GET';
     const headers = method === 'POST' ? '{"Content-Type":"application/x-www-form-urlencoded"}' : '{}';
     const body = submission?.body ? new TextEncoder().encode(submission.body) : new Uint8Array(0);
-    __obscuraCore.ops.op_fetch_url(
+    const load = fullUrl.startsWith('data:')
+      ? Promise.resolve().then(() => {
+          const meta = fullUrl.slice(5, fullUrl.indexOf(','));
+          const charset = /(?:^|;)charset=(?:"([^"]+)"|([^;]+))/i.exec(meta);
+          const body = _decodeDataScriptUrl(fullUrl, charset?.[1] || charset?.[2]);
+          const media = meta.split(';')[0].toLowerCase();
+          // shortcut: non-HTML data documents render as text; add MIME-specific parsing when needed.
+          const html = media === 'text/html' ? body
+            : '<pre>' + body.replaceAll('&', '&amp;').replaceAll('<', '&lt;') + '</pre>';
+          return JSON.stringify({ status: 200, body: html, url: fullUrl });
+        })
+      : __obscuraCore.ops.op_fetch_url(
       fullUrl, method, headers, body, pageOrigin,
       'no-cors', submission ? 'include' : 'same-origin', 'Document'
-    ).then(raw => {
+    );
+    load.then(raw => {
       if (el._iframeRequest !== request) return;
       const response = JSON.parse(raw);
       if (!response.blocked && response.status > 0 && response.status < 400) {
@@ -7251,10 +7343,12 @@ class Document extends Node {
         globalThis.dispatchEvent(new Event('load'));
         _dom('performance_lifecycle', 'loadEventEnd');
         _dom('document_lifecycle', 'load');
+        if (generation === this._writeGeneration)
+          _documentRootState(_documentInstances, this)?.onWrittenLoad?.();
       };
       complete();
     };
-    setTimeout(finishParsing, 0);
+    finishParsing();
   }
   hasFocus() { return !this._detached; }
   queryCommandSupported(commandId) {
@@ -9063,14 +9157,39 @@ if (typeof Headers === "undefined") {
 // zone.js prefers to walk XMLHttpRequestEventTarget.prototype for addEventListener/
 // removeEventListener/dispatchEvent descriptors before falling back to XHR.prototype.
 class XMLHttpRequestEventTarget {
+  #listeners = null;
+  #handlers = null;
+
+  #setHandler(name, value) {
+    if (typeof value === 'function') (this.#handlers ||= Object.create(null))[name] = value;
+    else if (this.#handlers) this.#handlers[name] = null;
+  }
+
+  get onloadstart() { return this.#handlers?.onloadstart ?? null; }
+  set onloadstart(value) { this.#setHandler('onloadstart', value); }
+  get onprogress() { return this.#handlers?.onprogress ?? null; }
+  set onprogress(value) { this.#setHandler('onprogress', value); }
+  get onabort() { return this.#handlers?.onabort ?? null; }
+  set onabort(value) { this.#setHandler('onabort', value); }
+  get onerror() { return this.#handlers?.onerror ?? null; }
+  set onerror(value) { this.#setHandler('onerror', value); }
+  get onload() { return this.#handlers?.onload ?? null; }
+  set onload(value) { this.#setHandler('onload', value); }
+  get ontimeout() { return this.#handlers?.ontimeout ?? null; }
+  set ontimeout(value) { this.#setHandler('ontimeout', value); }
+  get onloadend() { return this.#handlers?.onloadend ?? null; }
+  set onloadend(value) { this.#setHandler('onloadend', value); }
+  get onreadystatechange() { return this.#handlers?.onreadystatechange ?? null; }
+  set onreadystatechange(value) { this.#setHandler('onreadystatechange', value); }
+
   addEventListener(type, handler) {
-    if (!this._listeners) this._listeners = {};
-    if (!this._listeners[type]) this._listeners[type] = [];
-    this._listeners[type].push(handler);
+    const listeners = this.#listeners ||= Object.create(null);
+    if (!listeners[type]) listeners[type] = [];
+    listeners[type].push(handler);
   }
   removeEventListener(type, handler) {
-    if (this._listeners && this._listeners[type]) {
-      this._listeners[type] = this._listeners[type].filter(h => h !== handler);
+    if (this.#listeners?.[type]) {
+      this.#listeners[type] = this.#listeners[type].filter(h => h !== handler);
     }
   }
   dispatchEvent(event) {
@@ -9079,14 +9198,21 @@ class XMLHttpRequestEventTarget {
     const ev = (typeof event === 'object') ? event : { type: event };
     ev.target = ev.target || this;
     ev.currentTarget = ev.currentTarget || this;
-    const type = ev.type;
-    const handlers = (this._listeners && this._listeners[type]) || [];
-    for (const h of handlers) { try { h.call(this, ev); } catch (e) {} }
-    const prop = 'on' + type;
-    if (typeof this[prop] === 'function') {
-      try { this[prop](ev); } catch (e) {}
-    }
+    this.#dispatch(ev);
     return true;
+  }
+
+  _fireEvent(type) {
+    this.#dispatch({ type, target: this, currentTarget: this, bubbles: false });
+  }
+
+  #dispatch(event) {
+    const handlers = this.#listeners?.[event.type] || [];
+    for (const handler of handlers) { try { handler.call(this, event); } catch (e) {} }
+    const handler = this.#handlers?.['on' + event.type];
+    if (typeof handler === 'function') {
+      try { handler.call(this, event); } catch (e) {}
+    }
   }
 }
 globalThis.XMLHttpRequestEventTarget = XMLHttpRequestEventTarget;
@@ -9096,101 +9222,98 @@ _markNative(XMLHttpRequestEventTarget.prototype.removeEventListener);
 _markNative(XMLHttpRequestEventTarget.prototype.dispatchEvent);
 
 globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarget {
-  static UNSENT = 0;
-  static OPENED = 1;
-  static HEADERS_RECEIVED = 2;
-  static LOADING = 3;
-  static DONE = 4;
-  UNSENT = 0; OPENED = 1; HEADERS_RECEIVED = 2; LOADING = 3; DONE = 4;
+  #readyState = 0;
+  #status = 0;
+  #statusText = "";
+  #responseText = "";
+  #responseXML = null;
+  #responseURL = "";
+  #responseType = "";
+  #response = null;
+  #timeout = 0;
+  #withCredentials = false;
+  #upload = { addEventListener(){}, removeEventListener(){} };
+  #method = "GET";
+  #url = "";
+  #headers = {};
+  #responseHeaders = {};
+  #aborted = false;
+  #overrideMime = null;
 
-  constructor() {
-    super();
-    this.readyState = 0;
-    this.status = 0;
-    this.statusText = "";
-    this.responseText = "";
-    this.responseXML = null;
-    this.responseURL = "";
-    this.responseType = "";
-    this.response = null;
-    this.timeout = 0;
-    this.withCredentials = false;
-    this.upload = { addEventListener(){}, removeEventListener(){} };
-    this._method = "GET";
-    this._url = "";
-    this._headers = {};
-    this._responseHeaders = {};
-    this._aborted = false;
-    this._listeners = {};
-    this.onreadystatechange = null;
-    this.onload = null;
-    this.onerror = null;
-    this.onabort = null;
-    this.onprogress = null;
-    this.ontimeout = null;
-    this.onloadstart = null;
-    this.onloadend = null;
-  }
+  get readyState() { return this.#readyState; }
+  get status() { return this.#status; }
+  get statusText() { return this.#statusText; }
+  get responseText() { return this.#responseText; }
+  get responseXML() { return this.#responseXML; }
+  get responseURL() { return this.#responseURL; }
+  get response() { return this.#response; }
+  get responseType() { return this.#responseType; }
+  set responseType(value) { this.#responseType = value; }
+  get timeout() { return this.#timeout; }
+  set timeout(value) { this.#timeout = value; }
+  get withCredentials() { return this.#withCredentials; }
+  set withCredentials(value) { this.#withCredentials = value; }
+  get upload() { return this.#upload; }
 
   open(method, url, async_) {
-    this._method = method;
-    this._url = url;
-    this._headers = {};
-    this._responseHeaders = {};
-    this._aborted = false;
-    this.status = 0;
-    this.statusText = "";
-    this.responseText = "";
-    this.response = null;
+    this.#method = method;
+    this.#url = url;
+    this.#headers = {};
+    this.#responseHeaders = {};
+    this.#aborted = false;
+    this.#status = 0;
+    this.#statusText = "";
+    this.#responseText = "";
+    this.#response = null;
     this._setReadyState(1);
   }
 
   setRequestHeader(name, value) {
     name = String(name); value = String(value);
-    if (!_isForbiddenRequestHeader(name, value)) this._headers[name] = value;
+    if (!_isForbiddenRequestHeader(name, value)) this.#headers[name] = value;
   }
 
   getResponseHeader(name) {
     const lower = name.toLowerCase();
-    for (const [k, v] of Object.entries(this._responseHeaders)) {
+    for (const [k, v] of Object.entries(this.#responseHeaders)) {
       if (k.toLowerCase() === lower) return v;
     }
     return null;
   }
 
   getAllResponseHeaders() {
-    return Object.entries(this._responseHeaders)
+    return Object.entries(this.#responseHeaders)
       .map(([k, v]) => k + ': ' + v)
       .join('\r\n');
   }
 
-  overrideMimeType(mime) { this._overrideMime = mime; }
+  overrideMimeType(mime) { this.#overrideMime = mime; }
 
   send(body) {
-    if (this.readyState !== 1) return;
-    if (this._aborted) return;
+    if (this.#readyState !== 1) return;
+    if (this.#aborted) return;
 
     const xhr = this;
     this._fireEvent('loadstart');
 
     // Same rule as fetch: always resolve through the URL parser.
-    let url = _resolveUrl(this._url);
+    let url = _resolveUrl(this.#url);
 
     _fetch(url, {
-      method: this._method,
-      headers: this._headers,
+      method: this.#method,
+      headers: this.#headers,
       body: body || undefined,
       mode: 'cors',
-      credentials: this.withCredentials ? 'include' : 'same-origin',
+      credentials: this.#withCredentials ? 'include' : 'same-origin',
     }, 'XHR').then(async (resp) => {
-      if (xhr._aborted) return;
+      if (xhr.#aborted) return;
 
-      xhr.status = resp.status;
-      xhr.statusText = resp.statusText || '';
-      xhr.responseURL = resp.url || url;
+      xhr.#status = resp.status;
+      xhr.#statusText = resp.statusText || '';
+      xhr.#responseURL = resp.url || url;
 
       if (resp.headers) {
-        resp.headers.forEach((v, k) => { xhr._responseHeaders[k] = v; });
+        resp.headers.forEach((v, k) => { xhr.#responseHeaders[k] = v; });
       }
 
       xhr._setReadyState(2); // HEADERS_RECEIVED
@@ -9203,116 +9326,93 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
       // Emscripten loaders fetch .wasm and data files this way, so they saw
       // corrupted assets while fetch() was byte-correct.
       const buffer = await resp.arrayBuffer();
-      if (xhr._aborted) return;
+      if (xhr.#aborted) return;
 
-      const wantsText = xhr.responseType === '' || xhr.responseType === 'text'
-                     || xhr.responseType === 'json' || xhr.responseType === 'document';
+      const wantsText = xhr.#responseType === '' || xhr.#responseType === 'text'
+                     || xhr.#responseType === 'json' || xhr.#responseType === 'document';
       // Decoding a multi-megabyte binary body into a string nobody reads is
       // pure waste, and responseText is not defined for the binary types.
       const text = wantsText ? new TextDecoder().decode(buffer) : '';
 
-      xhr.responseText = text;
+      xhr.#responseText = text;
       xhr._setReadyState(3); // LOADING
 
-      switch (xhr.responseType) {
+      switch (xhr.#responseType) {
         case 'json':
-          try { xhr.response = JSON.parse(text); } catch(e) { xhr.response = null; }
+          try { xhr.#response = JSON.parse(text); } catch(e) { xhr.#response = null; }
           break;
         case 'text':
         case '':
-          xhr.response = text;
+          xhr.#response = text;
           break;
         case 'arraybuffer':
-          xhr.response = buffer;
+          xhr.#response = buffer;
           break;
         case 'blob':
-          xhr.response = new Blob([buffer]);
+          xhr.#response = new Blob([buffer]);
           break;
         case 'document':
-          xhr.response = text; // simplified
+          xhr.#response = text; // simplified
           break;
         default:
-          xhr.response = text;
+          xhr.#response = text;
       }
 
       xhr._setReadyState(4); // DONE
       xhr._fireEvent('load');
       xhr._fireEvent('loadend');
     }).catch((err) => {
-      if (xhr._aborted) return;
-      xhr.status = 0;
-      xhr.readyState = 4;
+      if (xhr.#aborted) return;
+      xhr.#status = 0;
+      xhr.#readyState = 4;
       xhr._fireEvent('readystatechange');
       if (err && err.__aborted) {
-        xhr._aborted = true;
+        xhr.#aborted = true;
         xhr._fireEvent('abort');
         xhr._fireEvent('loadend');
-        if (xhr.onabort) xhr.onabort(err);
       } else {
         xhr._fireEvent('error');
         xhr._fireEvent('loadend');
-        if (xhr.onerror) xhr.onerror(err);
       }
     });
   }
 
   abort() {
-    this._aborted = true;
-    if (this.readyState > 0 && this.readyState < 4) {
+    this.#aborted = true;
+    if (this.#readyState > 0 && this.#readyState < 4) {
       this._setReadyState(4);
       this._fireEvent('abort');
       this._fireEvent('loadend');
     }
-    this.readyState = 0;
-  }
-
-  addEventListener(type, handler) {
-    if (!this._listeners[type]) this._listeners[type] = [];
-    this._listeners[type].push(handler);
-  }
-
-  removeEventListener(type, handler) {
-    if (this._listeners[type]) {
-      this._listeners[type] = this._listeners[type].filter(h => h !== handler);
-    }
-  }
-
-  // Per WHATWG DOM spec, required by zone.js which patches XHR via
-  // Object.getOwnPropertyDescriptor on XMLHttpRequestEventTarget.prototype.
-  dispatchEvent(event) {
-    _demoteAuthorEvent(event);
-    if (!event || !event.type) return false;
-    const ev = (typeof event === 'object') ? event : { type: event };
-    ev.target = ev.target || this;
-    ev.currentTarget = ev.currentTarget || this;
-    const type = ev.type;
-    const handlers = (this._listeners && this._listeners[type]) || [];
-    for (const h of handlers) { try { h.call(this, ev); } catch (e) {} }
-    const prop = 'on' + type;
-    if (typeof this[prop] === 'function') {
-      try { this[prop](ev); } catch (e) {}
-    }
-    return true;
+    this.#readyState = 0;
   }
 
   _setReadyState(state) {
-    this.readyState = state;
+    this.#readyState = state;
     this._fireEvent('readystatechange');
-    if (this.onreadystatechange) {
-      try { this.onreadystatechange(); } catch(e) {}
-    }
-  }
-
-  _fireEvent(type) {
-    const event = { type, target: this, currentTarget: this, bubbles: false };
-    const handlers = this._listeners[type] || [];
-    for (const h of handlers) { try { h.call(this, event); } catch(e) {} }
-    const prop = 'on' + type;
-    if (type !== 'readystatechange' && typeof this[prop] === 'function') {
-      try { this[prop](event); } catch(e) {}
-    }
   }
 };
+// The handler is stored by XMLHttpRequestEventTarget but exposed on XHR.
+Object.defineProperty(XMLHttpRequest.prototype, 'onreadystatechange',
+  Object.getOwnPropertyDescriptor(XMLHttpRequestEventTarget.prototype, 'onreadystatechange'));
+delete XMLHttpRequestEventTarget.prototype.onreadystatechange;
+for (const [name, value] of Object.entries({ UNSENT: 0, OPENED: 1, HEADERS_RECEIVED: 2, LOADING: 3, DONE: 4 })) {
+  const descriptor = { value, enumerable: true };
+  Object.defineProperty(XMLHttpRequest, name, descriptor);
+  Object.defineProperty(XMLHttpRequest.prototype, name, descriptor);
+}
+for (const [prototype, names] of [
+  [XMLHttpRequest.prototype, ['readyState', 'status', 'statusText', 'responseText', 'responseXML',
+    'responseURL', 'response', 'responseType', 'timeout', 'withCredentials', 'upload', 'onreadystatechange']],
+  [XMLHttpRequestEventTarget.prototype, ['onloadstart', 'onprogress', 'onabort', 'onerror',
+    'onload', 'ontimeout', 'onloadend']],
+]) {
+  for (const name of names) {
+    Object.defineProperty(prototype, name, {
+      ...Object.getOwnPropertyDescriptor(prototype, name), enumerable: true,
+    });
+  }
+}
 _markNative(XMLHttpRequest);
 _markNative(XMLHttpRequest.prototype.open);
 _markNative(XMLHttpRequest.prototype.send);
@@ -13494,7 +13594,7 @@ globalThis.crypto = globalThis.crypto || new globalThis.Crypto();
 // the challenge never completes (issue #389). Clone buffers, typed arrays,
 // maps/sets, dates, errors, and plain objects recursively; CryptoKey and other
 // types that register a clone hook (see crypto.subtle below) are routed there.
-function _structuredClone(value, seen) {
+function _structuredClone(value, seen, crossRealm = false) {
   // Functions and symbols are not structured-cloneable (HTML structured clone,
   // DataCloneError). This must run before the primitive early-return below,
   // which would otherwise pass them through by reference.
@@ -13502,52 +13602,63 @@ function _structuredClone(value, seen) {
     throw new DOMException("Failed to execute 'structuredClone': value could not be cloned.", "DataCloneError");
   }
   if (value === null || typeof value !== "object") return value;
+  if (_messagePortState.has(value)) {
+    throw new DOMException("Failed to execute 'structuredClone': MessagePort requires transfer.", "DataCloneError");
+  }
   if (seen.has(value)) return seen.get(value);
+  const tag = crossRealm ? Object.prototype.toString.call(value) : null;
   // Typed arrays: copy the underlying buffer slice. DataView has no .slice(),
   // so slice its buffer over the view's range and wrap a fresh view.
   if (ArrayBuffer.isView(value)) {
-    if (value instanceof DataView) {
-      const buf = value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
+    if (value instanceof DataView || tag === '[object DataView]') {
+      const buf = ArrayBuffer.prototype.slice.call(
+        value.buffer, value.byteOffset, value.byteOffset + value.byteLength);
       const copy = new DataView(buf);
       seen.set(value, copy);
       return copy;
     }
-    const Ctor = value.constructor;
-    const copy = new Ctor(value.slice());
+    const Ctor = tag ? (globalThis[tag.slice(8, -1)] || value.constructor) : value.constructor;
+    const copy = new Ctor(value);
     seen.set(value, copy);
     return copy;
   }
-  if (value instanceof ArrayBuffer) {
-    const copy = value.slice(0);
+  if (value instanceof ArrayBuffer || tag === '[object ArrayBuffer]') {
+    const copy = ArrayBuffer.prototype.slice.call(value, 0);
     seen.set(value, copy);
     return copy;
   }
-  if (value instanceof SharedArrayBuffer) {
+  if (value instanceof SharedArrayBuffer || tag === '[object SharedArrayBuffer]') {
     return value; // transferable, not copyable
   }
-  if (value instanceof Date) return new Date(value.getTime());
-  if (value instanceof RegExp) return new RegExp(value.source, value.flags);
-  if (value instanceof Map) {
+  if (value instanceof Date || tag === '[object Date]') return new Date(Date.prototype.getTime.call(value));
+  if (value instanceof RegExp || tag === '[object RegExp]') return new RegExp(value.source, value.flags);
+  if (value instanceof Map || tag === '[object Map]') {
     const m = new Map();
     seen.set(value, m);
-    for (const [k, v] of value) m.set(_structuredClone(k, seen), _structuredClone(v, seen));
+    for (const [k, v] of value) m.set(_structuredClone(k, seen, crossRealm), _structuredClone(v, seen, crossRealm));
     return m;
   }
-  if (value instanceof Set) {
+  if (value instanceof Set || tag === '[object Set]') {
     const s = new Set();
     seen.set(value, s);
-    for (const v of value) s.add(_structuredClone(v, seen));
+    for (const v of value) s.add(_structuredClone(v, seen, crossRealm));
     return s;
   }
-  if (value instanceof Error) {
-    const Ctor = value.constructor || Error;
-    const e = new Ctor(value.message);
+  if (value instanceof Error || tag === '[object Error]' || tag === '[object DOMException]') {
+    let Ctor = value.constructor || Error;
+    if (crossRealm) {
+      const constructors = { Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError };
+      Ctor = Object.prototype.hasOwnProperty.call(constructors, value.name)
+        ? constructors[value.name] : Error;
+    }
+    const e = tag === '[object DOMException]'
+      ? new DOMException(value.message, value.name) : new Ctor(value.message);
     // Record the clone before recursing into `cause`, otherwise a cycle
     // through the error (e.cause === e) recurses until the stack overflows.
     seen.set(value, e);
     if (value.name) e.name = value.name;
     if (value.stack) e.stack = value.stack;
-    if (value.cause !== undefined) e.cause = _structuredClone(value.cause, seen);
+    if (value.cause !== undefined) e.cause = _structuredClone(value.cause, seen, crossRealm);
     return e;
   }
   // Platform objects that carry internal slots opt into cloning via a hook
@@ -13566,7 +13677,7 @@ function _structuredClone(value, seen) {
   seen.set(value, out);
   for (const k in value) {
     if (Object.prototype.hasOwnProperty.call(value, k)) {
-      const cloned = _structuredClone(value[k], seen);
+      const cloned = _structuredClone(value[k], seen, crossRealm);
       // Only `__proto__` needs defineProperty: plain assignment would hit the
       // inherited prototype setter and reparent the clone instead of adding an
       // own data property. Every other key takes the fast assignment path.
@@ -13586,11 +13697,16 @@ function _structuredClone(value, seen) {
   const syms = Object.getOwnPropertySymbols(value);
   for (const s of syms) {
     const d = Object.getOwnPropertyDescriptor(value, s);
-    if (d && "value" in d) out[s] = _structuredClone(d.value, seen);
+    if (d && "value" in d) out[s] = _structuredClone(d.value, seen, crossRealm);
   }
   return out;
 }
-globalThis.structuredClone = globalThis.structuredClone || ((v) => _structuredClone(v, new Map()));
+globalThis.structuredClone = globalThis.structuredClone || ((v, options) => {
+  if (options?.transfer !== undefined && Array.from(options.transfer).length) {
+    throw new DOMException("Failed to execute 'structuredClone': unsupported transfer.", "DataCloneError");
+  }
+  return _structuredClone(v, new Map());
+});
 globalThis.reportError = globalThis.reportError || ((e) => console.error(e));
 
 // WHATWG Storage as a legacy platform object: a Proxy routes property access
@@ -16602,27 +16718,49 @@ function _realmOrigin() {
 
 // Whether a postMessage restricted to `targetOrigin` may be delivered to a
 // realm whose current origin is `receiverOrigin`, given the sender's origin.
-// Mirrors the browser check done at delivery time: '*' (or an unspecified '')
-// allows any origin; '/' requires the receiver to be same-origin as the sender;
-// anything else must equal the receiver's own origin.
+// The sender normalizes explicit URLs to origins before queuing the message.
+// '/' requires the receiver to be same-origin with the sender.
 function _targetOriginAllows(targetOrigin, receiverOrigin, senderOrigin) {
   if (!targetOrigin || targetOrigin === '*') return true;
-  let expected;
-  if (targetOrigin === '/') {
-    expected = senderOrigin;
-  } else {
-    try { expected = new URL(targetOrigin).origin; } catch (_) { expected = targetOrigin; }
-  }
-  return receiverOrigin === expected;
+  return receiverOrigin === (targetOrigin === '/' ? senderOrigin : targetOrigin);
 }
 
-function _serializeFrameMessage(data) {
+function _postMessageTargetOrigin(value) {
+  const options = value !== null && typeof value === 'object';
+  if (options) value = value.targetOrigin;
+  if (value === undefined || (value === null && !options)) return '/';
+  value = String(value);
+  if (value === '*' || value === '/') return value;
+  try { return new URL(value).origin; }
+  catch (_) { throw new DOMException('Invalid target origin.', 'SyntaxError'); }
+}
+
+function _serializeFrameMessage(data, transferIndexes) {
   let json;
   // Structured clone cannot cross realms here. JSON carries what postMessage is
   // actually used for; anything else throws the same DataCloneError a browser
   // throws for an unclonable value, rather than arriving silently as null.
   try {
-    json = JSON.stringify({ v: data === undefined ? null : data });
+    if (!transferIndexes) {
+      json = JSON.stringify({ v: data === undefined ? null : data });
+    } else {
+      const paths = new WeakMap();
+      const references = [];
+      const packet = { v: data === undefined ? null : data };
+      paths.set(packet, []);
+      json = JSON.stringify(packet, function (key, value) {
+        const path = paths.has(this) ? paths.get(this).concat(key) : [];
+        if (_messagePortState.has(value)) {
+          const index = transferIndexes.get(value);
+          if (index === undefined) throw new DOMException('The object could not be cloned.', 'DataCloneError');
+          references.push([path, index]);
+          return null;
+        }
+        if (value && typeof value === 'object') paths.set(value, path);
+        return value;
+      });
+      if (references.length) json = json.slice(0, -1) + ',"p":' + JSON.stringify(references) + '}';
+    }
   } catch (_) {
     throw new DOMException('The object could not be cloned.', 'DataCloneError');
   }
@@ -16630,23 +16768,50 @@ function _serializeFrameMessage(data) {
   return json;
 }
 
-function _sendContextMessage(contextId, data, targetOrigin) {
-  const frameId = __obscuraCore.ops.op_frame_relation(contextId, 5, 0, '');
-  if (frameId >= 0) return _sendRealmMessage(frameId, data, targetOrigin);
-  _serializeFrameMessage(data);
-  if (targetOrigin !== undefined && targetOrigin !== null) String(targetOrigin);
+function _postMessageTargetOrigin(value) {
+  const options = value !== null && typeof value === 'object';
+  if (options) value = value.targetOrigin;
+  if (value === undefined || (value === null && !options)) return '/';
+  value = String(value);
+  if (value === '*' || value === '/') return value;
+  try { return new URL(value).origin; }
+  catch (_) { throw new DOMException('Invalid target origin.', 'SyntaxError'); }
 }
 
-function _sendRealmMessage(targetFrameId, data, targetOrigin) {
+function _sendContextMessage(contextId, data, targetOrigin, transfer) {
+  const frameId = __obscuraCore.ops.op_frame_relation(contextId, 5, 0, '');
+  if (frameId >= 0) return _sendRealmMessage(frameId, data, targetOrigin, transfer);
+  const originArgument = targetOrigin;
+  if (targetOrigin && typeof targetOrigin === 'object' &&
+      ('targetOrigin' in targetOrigin || 'transfer' in targetOrigin)) {
+    transfer = targetOrigin.transfer;
+    targetOrigin = targetOrigin.targetOrigin;
+  }
+  if (transfer !== undefined && _messagePortTransferList(transfer).ports.length) {
+    throw new DOMException('The target browsing context is gone.', 'DataCloneError');
+  }
+  _serializeFrameMessage(data);
+  _postMessageTargetOrigin(originArgument);
+}
+
+function _sendRealmMessage(targetFrameId, data, targetOrigin, transfer) {
+  const originArgument = targetOrigin;
+  if (targetOrigin && typeof targetOrigin === 'object' &&
+      ('targetOrigin' in targetOrigin || 'transfer' in targetOrigin)) {
+    transfer = targetOrigin.transfer;
+    targetOrigin = targetOrigin.targetOrigin;
+  }
+  if (transfer !== undefined) {
+    const prepared = _messagePortTransferList(transfer);
+    if (prepared.ports.length) return _sendRealmMessageWithPorts(targetFrameId, data, originArgument, prepared);
+  }
   const json = _serializeFrameMessage(data);
-  // An unspecified targetOrigin stays permissive (empty string); the receiver
-  // enforces a specified one against its own origin in __obscura_deliverMessage.
-  const to = (targetOrigin === undefined || targetOrigin === null) ? '' : String(targetOrigin);
+  const to = _postMessageTargetOrigin(originArgument);
   if (__obscuraCore.ops.op_post_frame_message(targetFrameId >>> 0, to, json)) return;
   // Top-level self-posts also work in a standalone runtime without a Page to
   // drain cross-realm messages. Serialize only once, before scheduling.
   const origin = _realmOrigin();
-  if (!_targetOriginAllows(targetOrigin, origin, origin)) return;
+  if (!_targetOriginAllows(to, origin, origin)) return;
   const clone = JSON.parse(json).v;
   setTimeout(() => {
     try {
@@ -16656,6 +16821,73 @@ function _sendRealmMessage(targetFrameId, data, targetOrigin) {
       console.error('message listener failed:', error && error.message || error);
     }
   }, 0);
+}
+
+function _sendRealmMessageWithPorts(targetFrameId, data, originArgument, prepared) {
+  const json = _serializeFrameMessage(data, prepared.indexes);
+  const to = _postMessageTargetOrigin(originArgument);
+  _messagePortValidateTransfer(prepared);
+  if (targetFrameId === _realmFrameId) {
+    const ports = prepared.states.map((state, index) => {
+      _messagePortDetach(prepared.ports[index], state);
+      return _messagePortAdopt(state);
+    });
+    const origin = _realmOrigin();
+    const generation = _browserPostedTaskGeneration();
+    _browserPostedTaskEnqueue(() => {
+      if (!_targetOriginAllows(to, _realmOrigin(), origin)) {
+        for (const port of ports) port.close();
+        return;
+      }
+      const packet = JSON.parse(json);
+      _restoreFrameTransferredData(packet, ports);
+      _eventTargetDispatch(globalThis, globalThis.__obscura_markTrusted(
+        new MessageEvent('message', { data: packet.v, origin, source: globalThis, ports })));
+    }, _schedulerPriorityRank['user-visible'] * 2, generation,
+    () => { for (const port of ports) port.close(); });
+    return;
+  }
+  const token = __obscuraCore.ops.op_post_frame_message_with_ports(
+    targetFrameId >>> 0, to, json, prepared.states);
+  if (!token) throw new DOMException('The message queue is full.', 'QuotaExceededError');
+  for (let i = 0; i < prepared.ports.length; i++) {
+    const peer = prepared.states[i].entangled;
+    if (peer && !peer.scheduleDelivery) {
+      peer.scheduleDelivery = () => {
+        const last = peer.messageQueue[peer.messageQueue.length - 1];
+        if (last) last.generation = _browserPostedTaskGeneration();
+        _messagePortScheduleDelivery(peer.ownerPort);
+      };
+    }
+    _messagePortDetach(prepared.ports[i], prepared.states[i]);
+    prepared.states[i].pendingTransferToken = token;
+    if (peer) {
+      peer.entangled = null;
+      peer.pendingTarget = new WeakRef(prepared.states[i]);
+    }
+  }
+}
+
+function _restoreFrameTransferredData(packet, ports) {
+  if (!Array.isArray(packet.p)) return;
+  for (const entry of packet.p) {
+    if (!Array.isArray(entry) || entry.length !== 2) continue;
+    const [path, index] = entry;
+    if (!Array.isArray(path) || !path.length || !Number.isInteger(index) || index < 0 || index >= ports.length) continue;
+    let owner = packet;
+    for (let i = 0; i + 1 < path.length; i++) {
+      if (!owner || typeof owner !== 'object' || !Object.prototype.hasOwnProperty.call(owner, path[i])) {
+        owner = null;
+        break;
+      }
+      owner = owner[path[i]];
+    }
+    const key = path[path.length - 1];
+    if (!owner || typeof owner !== 'object' || !Object.prototype.hasOwnProperty.call(owner, key) || owner[key] !== null) continue;
+    Object.defineProperty(owner, key, {
+      value: ports[index], enumerable: true, writable: true, configurable: true,
+    });
+  }
 }
 
 // The frame's own window and document, when this page is allowed to touch
@@ -16700,7 +16932,10 @@ function _ensureInitialFrameRealm(element, srcdoc) {
     }
     child.__obscura_frameId = id;
     child.__obscura_parentFrameId = _realmFrameId;
-    child.__obscura_init();
+    child.__obscura_initialFrame = true;
+    child.__obscura_init(false, srcdoc === undefined && !opaque ? () => {
+      if (element.isConnected && element._frameId === id) element.dispatchEvent(new Event('load'));
+    } : null);
     if (!opaque) {
       Object.defineProperties(child, {
         parent: { value: globalThis, configurable: true },
@@ -16766,8 +17001,8 @@ function _frameWindowFor(frameId) {
 
   const parentId = Reflect.get(real, '__obscura_parentFrameId') || 0;
   const contextId = __obscuraCore.ops.op_frame_context(frameId);
-  const post = _markNative(function (data, targetOrigin, _transfer) {
-    _sendContextMessage(contextId, data, targetOrigin);
+  const post = _markNative(function (data, targetOrigin, transfer) {
+    _sendContextMessage(contextId, data, targetOrigin, transfer);
   });
   const win = new Proxy(real, {
     get(target, prop) {
@@ -16794,18 +17029,26 @@ function _frameWindowFor(frameId) {
 }
 
 // The host calls this inside the target realm.
-globalThis.__obscura_deliverMessage = function(dataJson, origin, sourceFrameId, targetOrigin, sourceContextId = -1) {
+globalThis.__obscura_deliverMessage = function(dataJson, origin, sourceFrameId, targetOrigin, sourceContextId = -1, portTransferId = 0) {
   // Enforce postMessage's targetOrigin against THIS (the receiving) realm's
   // origin, the same check a real browser does at delivery time. A mismatch
   // drops the message silently.
   if (!_targetOriginAllows(targetOrigin, _realmOrigin(), origin)) return;
-  let data = null;
-  try { data = JSON.parse(dataJson).v; } catch (_) {}
+  let packet = { v: null };
+  try { packet = JSON.parse(dataJson); } catch (_) {}
+  const states = portTransferId ? __obscuraCore.ops.op_take_frame_ports(portTransferId) : [];
+  if (portTransferId && !states.length) return;
+  const ports = states.map(state => {
+    state.crossRealm = true;
+    if (state.entangled) state.entangled.crossRealm = true;
+    return _messagePortAdopt(state);
+  });
+  _restoreFrameTransferredData(packet, ports);
   // Who to reply to: the frame above, or one of the frames below.
-  const source = sourceContextId >= 0 ? _windowForContext(sourceContextId)
-    : (globalThis.__obscura_frameId !== 0
-                  && sourceFrameId === globalThis.__obscura_parentFrameId)
+  const source = globalThis.__obscura_frameId !== 0
+                  && sourceFrameId === globalThis.__obscura_parentFrameId
     ? globalThis.parent
+    : sourceContextId >= 0 ? _windowForContext(sourceContextId)
     : _frameWindowFor(sourceFrameId);
   try {
     // Trusted, because the user agent delivers this event: the sender called
@@ -16813,7 +17056,7 @@ globalThis.__obscura_deliverMessage = function(dataJson, origin, sourceFrameId, 
     // drop anything untrusted, so an untrusted event is not merely suspicious,
     // it is silently discarded and the widget waits forever.
     _eventTargetDispatch(globalThis, globalThis.__obscura_markTrusted(
-      new MessageEvent('message', { data, origin, source })));
+      new MessageEvent('message', { data: packet.v, origin, source, ports })));
   } catch (error) {
     console.error('message listener failed:', error && error.message || error);
   }
@@ -16839,8 +17082,8 @@ function _windowForContext(contextId) {
 // across origins anyway. Widgets use postMessage regardless, which is what it
 // is for.
 class _RemoteWindow {
-  postMessage(data, targetOrigin, _transfer) {
-    _sendContextMessage(_remoteContextId(this), data, targetOrigin);
+  postMessage(data, targetOrigin, transfer) {
+    _sendContextMessage(_remoteContextId(this), data, targetOrigin, transfer);
   }
   get self() { return this.closed ? null : this; }
   get window() { return this.closed ? null : this; }
@@ -17021,13 +17264,13 @@ class _IframeWindow {
     return proxy;
   }
 
-  postMessage(data, targetOrigin, _transfer) {
+  postMessage(data, targetOrigin, transfer) {
     // Into the frame's own realm, through the host. This used to dispatch the
     // event on the *parent's* window, so a page could never actually talk to
     // the document inside its iframe. A frame that has not loaded yet has no
     // browsing context to receive anything.
     if (!this._frameId) return;
-    _sendRealmMessage(this._frameId, data, targetOrigin);
+    _sendRealmMessage(this._frameId, data, targetOrigin, transfer);
   }
 
   setTimeout(fn, ms) { return globalThis.setTimeout(fn, ms); }
@@ -18275,8 +18518,8 @@ globalThis.stop = function() {}; _markNative(globalThis.stop);
 // that posted to itself and waited for the `message` event waited forever.
 // Same realm, so this needs no host round trip; it is queued as a task because
 // postMessage never delivers synchronously.
-globalThis.postMessage = function(data, targetOrigin, _transfer) {
-  _sendRealmMessage(_realmFrameId, data, targetOrigin);
+globalThis.postMessage = function(data, targetOrigin, transfer) {
+  _sendRealmMessage(_realmFrameId, data, targetOrigin, transfer);
 };
 _markNative(globalThis.postMessage);
 globalThis.requestIdleCallback = globalThis.requestIdleCallback || function(cb) { return setTimeout(cb, 0); };
@@ -20004,6 +20247,7 @@ const _documentMembers = Object.freeze(Object.fromEntries([
   ['setWindowOrigin', _windowOriginDescriptor.set],
   ['getEventHandler', _eventHandlerGet],
   ['setEventHandler', _eventHandlerSet],
+  ['sendFrameMessage', _sendRealmMessage],
 ]));
 
 globalThis.__obscura_init_frames = function() {
@@ -20022,10 +20266,19 @@ globalThis.__obscura_init_frames = function() {
 
 };
 
-globalThis.__obscura_init = (function(skipFrames) {
+globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
   // The host sets __obscura_frameId on a frame realm before calling this.
   _realmFrameId = globalThis.__obscura_frameId >>> 0;
   _realmContextId = __obscuraCore.ops.op_frame_context(_realmFrameId);
+  if (globalThis.__obscura_initialFrame) {
+    delete globalThis.__obscura_initialFrame;
+    globalThis.postMessage = _markNative(function postMessage(data, targetOrigin, transfer) {
+      if (!__obscuraCore.ops.op_relay_initial_frame_message(
+          globalThis, _realmFrameId, data, targetOrigin, transfer)) {
+        _sendRealmMessage(_realmFrameId, data, targetOrigin, transfer);
+      }
+    });
+  }
   if (typeof __obscuraInitializeWebGL === 'function') __obscuraInitializeWebGL();
   _formCacheEpoch = null;
   _formOwnerSnapshots = new WeakMap();
@@ -20050,6 +20303,7 @@ globalThis.__obscura_init = (function(skipFrames) {
   const documentNid = +_dom("document_node_id");
   const document = new Document(documentNid);
   _document = document;
+  if (onWrittenLoad) _documentRootState(_documentInstances, document).onWrittenLoad = onWrittenLoad;
   // parentNode on <html> reaches the backing document node. Keep that wrapper
   // canonical so getRootNode(), isConnected, and identity comparisons return
   // the same Document object exposed as globalThis.document.
