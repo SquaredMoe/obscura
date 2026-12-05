@@ -497,6 +497,13 @@ fn form_cache_observer(
     })
 }
 
+pub struct PendingNavigation {
+    pub url: String,
+    pub method: String,
+    pub body: Vec<u8>,
+    pub content_type: Option<String>,
+}
+
 pub struct ObscuraState {
     pub dom: Option<DomTree>,
     pub(crate) current_script: Option<NodeId>,
@@ -545,7 +552,7 @@ pub struct ObscuraState {
     /// hints instead of the rustls ClientHello op_fetch_url would otherwise send.
     #[cfg(feature = "stealth")]
     pub stealth_client: Option<Arc<StealthHttpClient>>,
-    pub pending_navigation: Option<(String, String, String)>,
+    pub pending_navigation: Option<PendingNavigation>,
     /// The tab's session history as the owning page sees it: entry URLs, the
     /// index of this document's first entry, and the current index. Empty
     /// for frames and for runtimes outside a page, where `history` only
@@ -1707,9 +1714,9 @@ impl RealmStates {
         self.entries.iter().any(|(_, _, state)| state.borrow().pending_navigation.is_some())
     }
 
-    pub(crate) fn take_pending_navigations(&self) -> Vec<(u32, String, String, String)> {
+    pub(crate) fn take_pending_navigations(&self) -> Vec<(u32, PendingNavigation)> {
         self.entries.iter().filter_map(|(_, id, state)| {
-            state.borrow_mut().pending_navigation.take().map(|(url, method, body)| (*id, url, method, body))
+            state.borrow_mut().pending_navigation.take().map(|navigation| (*id, navigation))
         }).collect()
     }
 
@@ -2813,6 +2820,44 @@ fn op_form_cache_buffer<'s, 'i>(
         Some(store) => v8::SharedArrayBuffer::with_backing_store(scope, &store).into(),
         None => v8::null(scope).into(),
     }
+}
+
+/// `op_dom`'s "parent_node", "first_child", "last_child", "next_sibling" and
+/// "prev_sibling", in that order, for a caller that holds a node index. Tree
+/// walks read these links per node; the generic command path converts three
+/// strings in and one out for each. Returns -1 where that path does.
+#[op2(fast)]
+fn op_dom_link(state: &OpState, nid: u32, link: u32, frame_id: u32) -> i32 {
+    let shared = frame_state(state, frame_id);
+    let gs = shared.borrow();
+    let Some(dom) = gs.dom.as_ref() else { return -1 };
+    dom.with_node(NodeId::new(nid), |node| match link {
+        0 => node.parent,
+        1 => node.first_child,
+        2 => node.last_child,
+        3 => node.next_sibling,
+        4 => node.prev_sibling,
+        _ => None,
+    })
+    .flatten()
+    .map_or(-1, |id| id.index() as i32)
+}
+
+/// `op_dom`'s "text_content" without the JSON round trip.
+#[op2]
+#[string]
+fn op_dom_text_content(state: &OpState, nid: u32, frame_id: u32) -> String {
+    let shared = frame_state(state, frame_id);
+    let gs = shared.borrow();
+    gs.dom.as_ref().map(|dom| dom.text_content(NodeId::new(nid))).unwrap_or_default()
+}
+
+/// `op_dom`'s "contains".
+#[op2(fast)]
+fn op_dom_contains(state: &OpState, nid: u32, other: u32, frame_id: u32) -> bool {
+    let shared = frame_state(state, frame_id);
+    let gs = shared.borrow();
+    gs.dom.as_ref().is_some_and(|dom| dom.is_descendant(NodeId::new(nid), NodeId::new(other)))
 }
 
 #[op2]
@@ -3992,9 +4037,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
         "contains" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
             let other = arg2.parse::<u32>().unwrap_or(0);
-            dom.descendants(NodeId::new(nid))
-                .contains(&NodeId::new(other))
-                .to_string()
+            dom.is_descendant(NodeId::new(nid), NodeId::new(other)).to_string()
         }
         // arg1 is an inclusive ancestor of arg2 through ordinary parents.
         "is_inclusive_ancestor" => {
@@ -7475,7 +7518,9 @@ fn op_history_traverse(state: &OpState, index: u32, frame_id: u32) -> bool {
     let Some(url) = gs.session_history.urls.get(index).cloned() else {
         return false;
     };
-    gs.pending_navigation = Some((url, "GET".to_string(), String::new()));
+    gs.pending_navigation = Some(PendingNavigation {
+        url, method: "GET".into(), body: Vec::new(), content_type: None,
+    });
     gs.pending_history_traversal = Some(index);
     true
 }
@@ -7500,7 +7545,27 @@ fn op_navigate(
     // Moving it early let synchronous JS run between two navigations read and
     // write another origin's cookies through document.cookie, whose ops derive
     // the cookie domain from this URL (SOP bypass, #940).
-    gs.pending_navigation = Some((url.to_string(), method.to_string(), body.to_string()));
+    gs.pending_navigation = Some(PendingNavigation {
+        url: url.into(), method: method.into(), body: body.as_bytes().to_vec(), content_type: None,
+    });
+}
+
+#[op2]
+fn op_navigate_post(
+    state: &OpState,
+    #[string] url: &str,
+    #[buffer] body: JsBuffer,
+    #[string] content_type: &str,
+    frame_id: u32,
+) -> bool {
+    // Frame navigations currently re-enter author-observable parent JavaScript.
+    if frame_id != 0 { return false; }
+    let Some(gs) = navigation_state(state, frame_id) else { return false; };
+    gs.borrow_mut().pending_navigation = Some(PendingNavigation {
+        url: url.into(), method: "POST".into(), body: body.to_vec(),
+        content_type: Some(content_type.into()),
+    });
+    true
 }
 
 fn frame_message_queue_entry_limit() -> usize {
@@ -9295,6 +9360,9 @@ fn op_frame_name(state: &OpState, context_id: u32, #[string] value: Option<Strin
 pub fn build_extension() -> Extension {
     let mut ops = vec![
         op_dom(),
+        op_dom_link(),
+        op_dom_text_content(),
+        op_dom_contains(),
         op_form_owner(),
         op_form_cache_buffer(),
         op_create_select_allocator(),
@@ -9325,6 +9393,7 @@ pub fn build_extension() -> Extension {
         op_local_storage(),
         op_session_storage(),
         op_navigate(),
+        op_navigate_post(),
         op_session_history(),
         op_history_traverse(),
         op_frame_document_ready(),
@@ -9892,7 +9961,7 @@ pub(crate) fn ensure_resolved_scroll(state: &mut ObscuraState) -> Option<()> {
 }
 
 #[cfg(feature = "render")]
-fn ensure_resolved_scroll_for_geometry(state: &mut ObscuraState) -> Option<()> {
+pub(crate) fn ensure_resolved_scroll_for_geometry(state: &mut ObscuraState) -> Option<()> {
     ensure_resolved_scroll_for_consumer(state, true)
 }
 
@@ -10440,6 +10509,20 @@ fn clamp_scroll_offset_for_consumer(
     state.scroll_offset
 }
 
+/// Appends `value` as a JSON number, or `null` when JSON cannot represent it,
+/// which is what `serde_json` writes for a non-finite float.
+#[cfg(feature = "render")]
+fn push_json_number(out: &mut String, value: f32) {
+    use std::fmt::Write as _;
+    if value.is_finite() {
+        // Widen first, as `serde_json` does: the shortest decimal for the
+        // `f32` is a different `f64` once JavaScript parses it.
+        let _ = write!(out, "{}", f64::from(value));
+    } else {
+        out.push_str("null");
+    }
+}
+
 /// Real border-box geometry for an element from the obscura-render layout
 /// cache. The cache is computed lazily on first read and cleared on navigation
 /// (see `set_dom`). Coordinates are viewport-relative after the shared root
@@ -10474,31 +10557,39 @@ fn op_layout_geometry(state: &OpState, #[string] nid_str: String, frame_id: u32)
         let Some(client_rects) = prepared.viewport_client_rects_with_scroll(nid, scroll) else {
             return String::new();
         };
-        let client_rects = client_rects
-            .into_iter()
-            .map(|rect| {
-                serde_json::json!({
-                    "x": rect.x,
-                    "y": rect.y,
-                    "width": rect.width,
-                    "height": rect.height,
-                })
-            })
-            .collect::<Vec<_>>();
         let viewport_fixed = prepared.viewport_fixed_nodes().contains(&nid);
         let pointer_events_none = prepared.pointer_events_none(nid);
-        return serde_json::json!({
-            "x": rect.x,
-            "y": rect.y,
-            "width": rect.width,
-            "height": rect.height,
-            "clientWidth": client_width,
-            "clientHeight": client_height,
-            "clientRects": client_rects,
-            "viewportFixed": viewport_fixed,
-            "pointerEventsNone": pointer_events_none,
-        })
-        .to_string();
+        // Written directly: this runs once per element for every geometry
+        // read, and a `serde_json::Value` tree per call cost more than the
+        // layout lookup it reports.
+        let mut json = String::with_capacity(160 + 64 * client_rects.len());
+        json.push_str("{\"x\":");
+        push_json_number(&mut json, rect.x);
+        json.push_str(",\"y\":");
+        push_json_number(&mut json, rect.y);
+        json.push_str(",\"width\":");
+        push_json_number(&mut json, rect.width);
+        json.push_str(",\"height\":");
+        push_json_number(&mut json, rect.height);
+        json.push_str(",\"clientWidth\":");
+        push_json_number(&mut json, client_width);
+        json.push_str(",\"clientHeight\":");
+        push_json_number(&mut json, client_height);
+        json.push_str(",\"clientRects\":[");
+        for (index, rect) in client_rects.iter().enumerate() {
+            json.push_str(if index == 0 { "{\"x\":" } else { ",{\"x\":" });
+            push_json_number(&mut json, rect.x);
+            json.push_str(",\"y\":");
+            push_json_number(&mut json, rect.y);
+            json.push_str(",\"width\":");
+            push_json_number(&mut json, rect.width);
+            json.push_str(",\"height\":");
+            push_json_number(&mut json, rect.height);
+            json.push('}');
+        }
+        json.push_str(if viewport_fixed { "],\"viewportFixed\":true" } else { "],\"viewportFixed\":false" });
+        json.push_str(if pointer_events_none { ",\"pointerEventsNone\":true}" } else { ",\"pointerEventsNone\":false}" });
+        return json;
     }
     String::new()
 }
@@ -10766,28 +10857,48 @@ fn op_computed_style(
     if pseudo.is_empty() && needs_style_resolution && gs.animation_timeline.waapi_nodes().is_empty()
         && obscura_render::dom::NonGeometricStyleCache::supports(&property)
     {
-        let mut cached = gs.style_query_cache.take();
-        let stylesheet_generation = gs.dom.as_ref().map_or(0, |dom| dom.external_stylesheet_generation());
-        if !cached.as_ref().is_some_and(|cache| {
-            cache.task_generation == gs.animation_task_generation
-                && cache.activity_generation == gs.activity_generation
-                && cache.stylesheet_generation == stylesheet_generation
-                && cache.viewport == gs.viewport && cache.media == gs.render_media
-        }) {
-            cached = gs.dom.as_ref().and_then(|dom| {
-                obscura_render::dom::NonGeometricStyleCache::new(
-                    dom, gs.viewport, gs.render_media, &gs.stylesheet_cache,
-                )
-            }).map(|cascade| StyleQueryCache {
-                task_generation: gs.animation_task_generation,
-                activity_generation: gs.activity_generation,
-                stylesheet_generation, viewport: gs.viewport, media: gs.render_media, cascade,
+        let cold = gs.prepared_render.is_none();
+        let mut resolve = || {
+            let mut cached = gs.style_query_cache.take();
+            let stylesheet_generation = gs.dom.as_ref().map_or(0, |dom| dom.external_stylesheet_generation());
+            if !cached.as_ref().is_some_and(|cache| {
+                cache.task_generation == gs.animation_task_generation
+                    && cache.activity_generation == gs.activity_generation
+                    && cache.stylesheet_generation == stylesheet_generation
+                    && cache.viewport == gs.viewport && cache.media == gs.render_media
+            }) {
+                let cascade = {
+                    let state = &mut *gs;
+                    state.dom.as_ref().and_then(|dom| {
+                        if state.prepared_render.is_none() {
+                            Some(obscura_render::dom::NonGeometricStyleCache::new_cold(
+                                dom, state.viewport, state.render_media, &mut state.stylesheet_cache,
+                            ))
+                        } else {
+                            obscura_render::dom::NonGeometricStyleCache::new(
+                                dom, state.viewport, state.render_media, &state.stylesheet_cache,
+                            )
+                        }
+                    })
+                };
+                cached = cascade.map(|cascade| StyleQueryCache {
+                    task_generation: gs.animation_task_generation,
+                    activity_generation: gs.activity_generation,
+                    stylesheet_generation, viewport: gs.viewport, media: gs.render_media, cascade,
+                });
+            }
+            let snapshot = cached.as_mut().and_then(|cache| {
+                cache.cascade.resolve(gs.dom.as_ref()?, nid, &property)
             });
-        }
-        let snapshot = cached.as_mut().and_then(|cache| {
-            cache.cascade.resolve(gs.dom.as_ref()?, nid, &property)
-        });
-        gs.style_query_cache = cached;
+            gs.style_query_cache = cached;
+            snapshot
+        };
+        // Cold stylesheet parsing and cascade resolution run inside a V8 op.
+        let snapshot = if cold {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(resolve)).ok().flatten()
+        } else {
+            resolve()
+        };
         if let Some(snapshot) = snapshot {
             return serde_json::json!([false, snapshot]).to_string();
         }

@@ -1275,7 +1275,7 @@ impl ObscuraJsRuntime {
     }
 
     #[doc(hidden)]
-    pub fn take_pending_frame_navigations(&self) -> Vec<(u32, String, String, String)> {
+    pub fn take_pending_frame_navigations(&self) -> Vec<(u32, crate::ops::PendingNavigation)> {
         self.realm_states().borrow().take_pending_navigations()
     }
 
@@ -1500,6 +1500,12 @@ impl ObscuraJsRuntime {
     }
 
     pub fn take_pending_navigation(&self) -> Option<(String, String, String)> {
+        self.take_pending_navigation_request().map(|navigation| (
+            navigation.url, navigation.method, String::from_utf8_lossy(&navigation.body).into_owned(),
+        ))
+    }
+
+    pub fn take_pending_navigation_request(&self) -> Option<crate::ops::PendingNavigation> {
         self.state.borrow_mut().pending_navigation.take()
     }
 
@@ -1746,6 +1752,8 @@ impl ObscuraJsRuntime {
                 "globalThis.__obscura_viewport_w={width};\
                  globalThis.__obscura_viewport_h={height};\
                  globalThis.innerWidth={width};globalThis.innerHeight={height};\
+                 globalThis.outerWidth=Math.max(globalThis.screen.width,{width});\
+                 globalThis.outerHeight=Math.max(globalThis.screen.availHeight,{height});\
                  globalThis.__obscura_recompute_media_queries();\
                  if(globalThis.visualViewport){{\
                    globalThis.visualViewport.width={width};\
@@ -2223,33 +2231,33 @@ impl ObscuraJsRuntime {
         };
         let mut urls = Vec::new();
         for id in dom.descendants(dom.document()) {
-            let Some(node) = dom.get_node(id) else {
+            // Read in place: `get_node` clones the node, and this scan visits
+            // every node of the document while only images and videos matter.
+            // `Some(Some(profile))` is an image, `Some(None)` a video.
+            let Some(kind) = dom.with_node(id, |node| match node.as_element()?.local.as_ref() {
+                "img" => Some(Some(match node
+                    .get_attribute("crossorigin")
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("use-credentials") => crate::ops::ImageRequestProfile::CorsInclude,
+                    Some(_) => crate::ops::ImageRequestProfile::CorsSameOrigin,
+                    None => crate::ops::ImageRequestProfile::NoCorsInclude,
+                })),
+                "video" => Some(None),
+                _ => None,
+            }).flatten() else {
                 continue;
             };
-            let Some(element) = node.as_element() else {
-                continue;
-            };
-            let candidate = match element.local.as_ref() {
-                "img" => state
+            let candidate = match kind {
+                Some(profile) => state
                     .render_resources
                     .cached_image_element_metadata(dom, id, state.viewport, base_url.as_deref())
-                    .map(|(url, _, known, _)| {
-                        let profile = match node
-                            .get_attribute("crossorigin")
-                            .map(|value| value.trim().to_ascii_lowercase())
-                            .as_deref()
-                        {
-                            Some("use-credentials") => crate::ops::ImageRequestProfile::CorsInclude,
-                            Some(_) => crate::ops::ImageRequestProfile::CorsSameOrigin,
-                            None => crate::ops::ImageRequestProfile::NoCorsInclude,
-                        };
-                        (url, profile, known)
-                    }),
-                "video" => state
+                    .map(|(url, _, known, _)| (url, profile, known)),
+                None => state
                     .render_resources
                     .cached_video_poster_metadata(dom, id, base_url.as_deref())
                     .map(|(url, profile, known, _)| (url, profile, known)),
-                _ => None,
             };
             let Some((url, profile, known)) = candidate else {
                 continue;
@@ -4508,6 +4516,55 @@ impl ObscuraJsRuntime {
     }
 
     #[cfg(feature = "render")]
+    pub fn native_hit_is_within(&self, target: NodeId, x: f64, y: f64) -> Option<bool> {
+        if !x.is_finite() || !y.is_finite() { return Some(false); }
+        let mut state = self.state.borrow_mut();
+        crate::ops::sample_live_document_animations(&mut state);
+        crate::ops::ensure_resolved_scroll_for_geometry(&mut state)?;
+        let (_, scroll) = state.resolved_scroll.as_ref()?;
+        let prepared = state.prepared_render.as_ref()?;
+        let dom = state.dom.as_ref()?;
+        let hit = prepared.hit_test(dom, scroll, x as f32, y as f32);
+        Some(hit.is_some_and(|hit| dom.is_host_including_inclusive_ancestor(target, hit)))
+    }
+
+    #[cfg(feature = "render")]
+    pub fn accessibility_visibility(&self, id: NodeId) -> Option<bool> {
+        let mut state = self.state.borrow_mut();
+        crate::ops::sample_live_document_animations(&mut state);
+        if state.animation_timeline.waapi_nodes().is_empty() {
+            if let Some(visible) = state.dom.as_ref().and_then(|dom| {
+                obscura_render::dom::accessibility_visibility_without_layout(
+                    dom, id, state.viewport, state.render_media, &state.stylesheet_cache,
+                )
+            }) {
+                return Some(visible);
+            }
+        }
+        let rendered_path = {
+            let dom = state.dom.as_ref()?;
+            let mut path = Vec::new();
+            let mut current = Some(id);
+            while let Some(node) = current.filter(|node| *node != dom.document()) {
+                if path.len() >= dom.len() { return None; }
+                path.push(node);
+                current = obscura_render::dom::rendered_parent(dom, node);
+            }
+            if current != Some(dom.document()) { return Some(false); }
+            path
+        };
+        let prepared = crate::ops::ensure_prepared_render(&mut state)?;
+        let styles = &prepared.layout().styles;
+        let mut hidden = false;
+        for node in rendered_path.iter().rev() {
+            let style = styles.get(node)?;
+            if style.display == obscura_render::Display::None { return Some(false); }
+            if let Some(value) = style.visibility_hidden { hidden = value; }
+        }
+        Some(!hidden)
+    }
+
+    #[cfg(feature = "render")]
     pub fn accessibility_styles(&self) -> HashMap<NodeId, AccessibilityStyle> {
         let mut state = self.state.borrow_mut();
         crate::ops::sample_live_document_animations(&mut state);
@@ -4881,71 +4938,29 @@ impl ObscuraJsRuntime {
             });
         }
         let value = self.v8_to_json(result)?;
-        Ok(Self::info_from_json(&value))
+        Ok(Self::info_from_json(value))
     }
 
-    fn info_from_json(value: &serde_json::Value) -> RemoteObjectInfo {
-        match value {
-            serde_json::Value::Null => RemoteObjectInfo {
-                thrown: false,
-                js_type: "object".into(),
-                subtype: Some("null".into()),
-                class_name: String::new(),
-                description: "null".into(),
-                object_id: None,
-                value: Some(serde_json::Value::Null),
-                unserializable_value: None,
-            },
-            serde_json::Value::Bool(b) => RemoteObjectInfo {
-                thrown: false,
-                js_type: "boolean".into(),
-                subtype: None,
-                class_name: String::new(),
-                description: b.to_string(),
-                object_id: None,
-                value: Some(value.clone()),
-                unserializable_value: None,
-            },
-            serde_json::Value::Number(n) => RemoteObjectInfo {
-                thrown: false,
-                js_type: "number".into(),
-                subtype: None,
-                class_name: String::new(),
-                description: n.to_string(),
-                object_id: None,
-                value: Some(value.clone()),
-                unserializable_value: None,
-            },
-            serde_json::Value::String(s) => RemoteObjectInfo {
-                thrown: false,
-                js_type: "string".into(),
-                subtype: None,
-                class_name: String::new(),
-                description: s.clone(),
-                object_id: None,
-                value: Some(value.clone()),
-                unserializable_value: None,
-            },
-            serde_json::Value::Array(arr) => RemoteObjectInfo {
-                thrown: false,
-                js_type: "object".into(),
-                subtype: Some("array".into()),
-                class_name: "Array".into(),
-                description: format!("Array({})", arr.len()),
-                object_id: None,
-                value: Some(value.clone()),
-                unserializable_value: None,
-            },
-            serde_json::Value::Object(_) => RemoteObjectInfo {
-                thrown: false,
-                js_type: "object".into(),
-                subtype: None,
-                class_name: "Object".into(),
-                description: "Object".into(),
-                object_id: None,
-                value: Some(value.clone()),
-                unserializable_value: None,
-            },
+    /// Takes the value by value: a by-value result can be a large tree, and
+    /// the info becomes its only owner.
+    fn info_from_json(value: serde_json::Value) -> RemoteObjectInfo {
+        let (js_type, subtype, class_name, description) = match &value {
+            serde_json::Value::Null => ("object", Some("null"), "", "null".to_string()),
+            serde_json::Value::Bool(b) => ("boolean", None, "", b.to_string()),
+            serde_json::Value::Number(n) => ("number", None, "", n.to_string()),
+            serde_json::Value::String(s) => ("string", None, "", s.clone()),
+            serde_json::Value::Array(arr) => ("object", Some("array"), "Array", format!("Array({})", arr.len())),
+            serde_json::Value::Object(_) => ("object", None, "Object", "Object".to_string()),
+        };
+        RemoteObjectInfo {
+            thrown: false,
+            js_type: js_type.into(),
+            subtype: subtype.map(Into::into),
+            class_name: class_name.into(),
+            description,
+            object_id: None,
+            value: Some(value),
+            unserializable_value: None,
         }
     }
 
@@ -5336,6 +5351,90 @@ mod tests {
             "invalid":false, "forged":false,
             "events":[["input",true],["change",true],["input",true],["change",true]], "empty":0,
         }));
+    }
+
+    #[test]
+    fn form_data_includes_selected_and_empty_file_controls() {
+        let mut rt = setup_runtime("<form id=f><input name=upload type=file multiple><input name=empty type=file><input name=disabled type=file disabled></form><input name=external type=file form=f>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const form = document.getElementById('f');
+            const upload = form.querySelector('[name=upload]');
+            const external = document.querySelector('[name=external]');
+            __obscura_setInputFiles(upload, [
+              {name:'one.bin', type:'application/octet-stream', b64:'AID/'},
+              {name:'two.txt', type:'text/plain', b64:'aGk='}
+            ]);
+            __obscura_setInputFiles(external, [{name:'three.txt', type:'text/plain', b64:'b2s='}]);
+            const fd = new FormData(form);
+            return [...fd].map(([name, value]) => [name, value instanceof File,
+              value.name, value.type, value.size]);
+        })()"#).unwrap(), serde_json::json!([
+            ["upload", true, "one.bin", "application/octet-stream", 3],
+            ["upload", true, "two.txt", "text/plain", 2],
+            ["empty", true, "", "application/octet-stream", 0],
+            ["external", true, "three.txt", "text/plain", 2]
+        ]));
+    }
+
+    #[test]
+    fn form_data_includes_the_selected_submitter_in_tree_order() {
+        let mut rt = setup_runtime("<form id=f><input name=before value=one><button name=send value=yes>Send</button><input name=after value=two></form>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const form = document.getElementById('f');
+            return [...new FormData(form, form.querySelector('button'))];
+        })()"#).unwrap(), serde_json::json!([
+            ["before", "one"], ["send", "yes"], ["after", "two"]
+        ]));
+    }
+
+    #[test]
+    fn named_frame_multipart_does_not_pass_file_bytes_to_author_method() {
+        let mut rt = setup_runtime("<form id=f method=post enctype=multipart/form-data target=sink><input name=upload type=file></form><iframe name=sink></iframe>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const input = document.querySelector('[type=file]');
+            __obscura_setInputFiles(input, [{name:'private.bin', b64:'AID/'}]);
+            const frame = document.querySelector('iframe');
+            let leaked = false;
+            let randomCalls = 0;
+            Math.random = () => { randomCalls++; return 0; };
+            frame._loadIframeSrc = (url, submission) => { leaked = submission.body instanceof Uint8Array; };
+            let error = '';
+            try { document.getElementById('f').submit(); }
+            catch (e) { error = e.name; }
+            return [error, leaked, randomCalls];
+        })()"#).unwrap(), serde_json::json!(["NotSupportedError", false, 0]));
+    }
+
+    #[test]
+    fn native_submit_ignores_arguments_for_multipart_forms() {
+        let mut rt = setup_runtime("<form id=f method=post enctype=multipart/form-data><input name=value value=one></form>");
+        assert_eq!(rt.evaluate(r#"(() => { try { document.getElementById('f').submit('ignored'); return 'ok'; } catch (error) { return error.name; } })()"#).unwrap(),
+            serde_json::json!("ok"));
+        let request = rt.take_pending_navigation_request().unwrap();
+        assert_eq!(request.method, "POST");
+        assert!(request.content_type.as_deref().unwrap().starts_with("multipart/form-data; boundary="));
+    }
+
+    #[test]
+    fn request_submit_uses_submitter_method_for_multipart_choice() {
+        let mut rt = setup_runtime("<form id=f method=post enctype=multipart/form-data><button id=b name=send value=yes formmethod=get>Send</button></form>");
+        rt.evaluate("document.getElementById('f').requestSubmit(document.getElementById('b'))").unwrap();
+        let request = rt.take_pending_navigation_request().unwrap();
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.content_type, None);
+
+        let mut rt = setup_runtime("<form id=f method=get><button id=b name=send value=yes formmethod=post formenctype=multipart/form-data>Send</button></form>");
+        rt.evaluate("document.getElementById('f').requestSubmit(document.getElementById('b'))").unwrap();
+        let request = rt.take_pending_navigation_request().unwrap();
+        assert_eq!(request.method, "POST");
+        assert!(request.content_type.as_deref().unwrap().starts_with("multipart/form-data; boundary="));
+    }
+
+    #[test]
+    fn form_data_ignores_input_type_tokens_on_other_controls() {
+        let mut rt = setup_runtime("<form id=f><select name=choice type=file><option value=one selected>One</option></select><textarea name=message type=submit>hello</textarea></form>");
+        assert_eq!(rt.evaluate(r#"(() => [...new FormData(document.getElementById('f'))])()"#).unwrap(),
+            serde_json::json!([["choice", "one"], ["message", "hello"]]));
     }
 
     #[test]
@@ -11442,6 +11541,21 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn outer_window_size_contains_the_live_viewport() {
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(parse_html("<html><body></body></html>"));
+        rt.set_viewport(1280.0, 720.0);
+        rt.set_screen_size_override(Some((1280.0, 720.0)), true);
+        rt.run_page_init();
+        let size = "[outerWidth, outerHeight, innerWidth, innerHeight]";
+        assert_eq!(rt.evaluate(size).unwrap(), serde_json::json!([1280, 720, 1280, 720]));
+
+        rt.set_viewport(390.0, 844.0);
+        rt.set_screen_size_override(Some((360.0, 800.0)), true);
+        assert_eq!(rt.evaluate(size).unwrap(), serde_json::json!([390, 844, 390, 844]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn screen_override_is_independent_live_and_preserves_screen_identity() {
         let dom = parse_html("<html><body></body></html>");
         let mut rt = ObscuraJsRuntime::new();
@@ -12208,6 +12322,28 @@ mod tests {
         })()"#).unwrap(), serde_json::json!([
             "rgb(255, 0, 0)", "rgb(0, 0, 255)", "inline", "rgb(0, 128, 0)"
         ]));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn cold_non_geometric_style_read_does_not_prepare_layout() {
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(parse_html("<!doctype html><style>a { display:block; color:red }</style><body><a id=target>text</a></body>"));
+        rt.set_viewport(400.0, 200.0);
+        rt.run_page_init();
+        assert!(rt.state.borrow().prepared_render.is_none());
+        assert_eq!(rt.evaluate("getComputedStyle(document.getElementById('target')).display").unwrap(),
+            serde_json::json!("block"));
+        assert!(rt.state.borrow().prepared_render.is_none(),
+            "a cold non-geometric style read must not run full layout");
+        assert_eq!(rt.evaluate("getComputedStyle(document.getElementById('target')).color").unwrap(),
+            serde_json::json!("rgb(255, 0, 0)"));
+        assert_eq!(rt.evaluate("document.getElementById('target').innerText").unwrap(),
+            serde_json::json!("text"));
+        assert!(rt.state.borrow().prepared_render.is_none());
+        assert!(rt.evaluate("document.getElementById('target').getBoundingClientRect().width").unwrap()
+            .as_f64().is_some_and(|width| width > 0.0));
+        assert!(rt.state.borrow().prepared_render.is_some());
     }
 
     #[cfg(feature = "render")]

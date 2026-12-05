@@ -314,6 +314,10 @@ pub(crate) struct DomTreeInner {
     node_generations: Option<Box<NodeAllocationGenerations>>,
     pub(crate) document: NodeId,
     pub(crate) id_index: HashMap<String, NodeId>,
+    /// Every element local name this arena has ever allocated. It only grows,
+    /// so a name missing here cannot be in the tree: selector queries use it
+    /// to skip scanning for a tag the document never contained.
+    element_names: HashSet<LocalName>,
     form_controls: HashMap<NodeId, FormControlState>,
     // Only parser-associated controls outside their form subtree need records.
     parser_form_owners: HashMap<NodeId, NodeId>,
@@ -358,6 +362,7 @@ impl DomTree {
                 node_generations: None,
                 document: NodeId(0),
                 id_index: HashMap::new(),
+                element_names: HashSet::new(),
                 form_controls: HashMap::new(),
                 parser_form_owners: HashMap::new(),
                 external_stylesheets: HashMap::new(),
@@ -576,6 +581,12 @@ impl DomTree {
         let inner = self.inner.borrow();
         inner.focused == Some(node) && inner.nodes.get(node.index())
             .and_then(Option::as_ref).is_some_and(|node| node.connected)
+    }
+
+    pub fn focused_node(&self) -> Option<NodeId> {
+        let inner = self.inner.borrow();
+        inner.focused.filter(|id| inner.nodes.get(id.index())
+            .and_then(Option::as_ref).is_some_and(|node| node.connected))
     }
 
     pub fn update_form_control_state(&self, node: NodeId, update: impl FnOnce(&mut FormControlState)) {
@@ -863,6 +874,13 @@ impl DomTree {
     /// Whether `ancestor` is an inclusive ancestor of `node` through ordinary
     /// parent links only (a shadow root ends the walk), as MutationObserver
     /// subtree matching requires. Bounded like the other ancestor walks.
+    /// Whether `node` is in `descendants(ancestor)`, answered by walking up
+    /// from `node` instead of collecting the subtree.
+    pub fn is_descendant(&self, ancestor: NodeId, node: NodeId) -> bool {
+        let exists = self.inner.borrow().nodes.get(ancestor.index()).is_some_and(Option::is_some);
+        exists && node != ancestor && self.is_inclusive_ancestor(ancestor, node)
+    }
+
     pub fn is_inclusive_ancestor(&self, ancestor: NodeId, node: NodeId) -> bool {
         let inner = self.inner.borrow();
         let mut current = Some(node);
@@ -926,6 +944,12 @@ impl DomTree {
         true
     }
 
+    /// Whether an element with this local name was ever allocated in this
+    /// tree. `false` is exact; `true` may refer to a detached or freed node.
+    pub(crate) fn may_contain_element_named(&self, local: &LocalName) -> bool {
+        self.inner.borrow().element_names.contains(local)
+    }
+
     pub fn new_node(&self, data: NodeData) -> NodeId {
         let mut inner = self.inner.borrow_mut();
         let id = if let Some(slot) = inner.free_list.pop() {
@@ -941,7 +965,10 @@ impl DomTree {
             NodeId(idx)
         };
 
-        if let NodeData::Element { ref attrs, .. } = data {
+        if let NodeData::Element { ref name, ref attrs, .. } = data {
+            if !inner.element_names.contains(&name.local) {
+                inner.element_names.insert(name.local.clone());
+            }
             if let Some(id_attr) = attrs.iter().find(|a| a.name.local.as_ref() == "id") {
                 // Keep the FIRST element created with a given id. Parse order is
                 // document order, so getElementById / querySelector('#id') return
@@ -1791,34 +1818,20 @@ impl DomTree {
 
     pub fn descendants(&self, node_id: NodeId) -> Vec<NodeId> {
         let inner = self.inner.borrow();
+        let node = |id: NodeId| inner.nodes.get(id.index()).and_then(|n| n.as_ref());
         let mut result = Vec::new();
-        let mut stack = Vec::new();
-
-        let mut first = inner.nodes.get(node_id.index())
-            .and_then(|n| n.as_ref())
-            .and_then(|n| n.first_child);
-        let mut children_to_push = Vec::new();
-        while let Some(child_id) = first {
-            children_to_push.push(child_id);
-            if children_to_push.len() > inner.nodes.len() {
-                eprintln!("obscura: sibling-chain cap hit at node {} - cycle", node_id.index());
-                break;
-            }
-            first = inner.nodes.get(child_id.index())
-                .and_then(|n| n.as_ref())
-                .and_then(|n| n.next_sibling);
-        }
-        for child_id in children_to_push.into_iter().rev() {
-            stack.push(child_id);
-        }
-
-        while let Some(current) = stack.pop() {
+        // Preorder over the first_child / next_sibling links. Only the deferred
+        // sibling of each ancestor on the current path is kept, so a leaf costs
+        // no allocation.
+        let mut siblings = Vec::new();
+        let mut next = node(node_id).and_then(|n| n.first_child);
+        while let Some(current) = next {
             result.push(current);
             // Defense in depth: a well-formed subtree has at most nodes.len()
-            // descendants. Exceeding that means the parent/child graph is cyclic
-            // (which the append_child / insert_before guards prevent); stop rather
-            // than grow the stack and result forever and wedge the engine. On a
-            // valid tree this bound is never reached, so the hot path is unchanged.
+            // descendants. Exceeding that means the parent/child or sibling
+            // graph is cyclic (which the append_child / insert_before guards
+            // prevent); stop rather than grow the result forever and wedge the
+            // engine. On a valid tree this bound is never reached.
             if result.len() > inner.nodes.len() {
                 eprintln!(
                     "obscura: descendants() cap hit at node {} ({} nodes) - tree has a cycle",
@@ -1827,24 +1840,16 @@ impl DomTree {
                 );
                 break;
             }
-
-            let mut child = inner.nodes.get(current.index())
-                .and_then(|n| n.as_ref())
-                .and_then(|n| n.first_child);
-            let mut children_to_push = Vec::new();
-            while let Some(child_id) = child {
-                children_to_push.push(child_id);
-                if children_to_push.len() > inner.nodes.len() {
-                    eprintln!("obscura: sibling-chain cap hit at node {} - cycle", current.index());
-                    break;
+            let (child, sibling) = node(current)
+                .map(|n| (n.first_child, n.next_sibling))
+                .unwrap_or_default();
+            next = match child {
+                Some(child) => {
+                    siblings.extend(sibling);
+                    Some(child)
                 }
-                child = inner.nodes.get(child_id.index())
-                    .and_then(|n| n.as_ref())
-                    .and_then(|n| n.next_sibling);
-            }
-            for child_id in children_to_push.into_iter().rev() {
-                stack.push(child_id);
-            }
+                None => sibling.or_else(|| siblings.pop()),
+            };
         }
 
         result
@@ -2438,6 +2443,33 @@ impl Default for DomTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_descendant_agrees_with_the_collected_subtree() {
+        let tree = crate::parse_html(
+            "<!doctype html><html><head><title>t</title></head><body><div id=a><p>one<b>two</b></p>\
+             <template><i>inert</i></template></div><section><div id=host><span>light</span></div></section></body></html>",
+        );
+        let host = tree.get_element_by_id("host").unwrap();
+        let root = tree.attach_shadow_root(host, ShadowRootMode::Open).unwrap();
+        let inside = tree.new_node(NodeData::Text { contents: "shadow".into() });
+        tree.append_child(root, inside);
+        let detached = tree.new_node(NodeData::Text { contents: "detached".into() });
+        let removed = tree.new_node(NodeData::Text { contents: "removed".into() });
+        tree.remove(removed);
+        let mut all: Vec<NodeId> = (0..tree.len() as u32 + 2).map(NodeId::new).collect();
+        all.extend([root, inside, detached, removed]);
+        for &ancestor in &all {
+            let subtree = tree.descendants(ancestor);
+            for &node in &all {
+                assert_eq!(
+                    tree.is_descendant(ancestor, node),
+                    subtree.contains(&node),
+                    "ancestor {} node {}", ancestor.index(), node.index(),
+                );
+            }
+        }
+    }
 
     #[test]
     fn reused_node_slots_have_distinct_allocation_identities() {

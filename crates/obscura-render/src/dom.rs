@@ -129,6 +129,17 @@ fn native_button_intrinsic_content(
             return;
         }
 
+        let outer_width = |style: &crate::LayoutStyle, width: f32| {
+            let horizontal_edges =
+                style.padding.left + style.padding.right + style.border.left + style.border.right;
+            let border_box = if style.box_sizing == crate::BoxSizing::ContentBox {
+                width + horizontal_edges
+            } else {
+                width.max(horizontal_edges)
+            };
+            border_box + style.margin.left.max(0.0) + style.margin.right.max(0.0)
+        };
+
         let is_atomic = matches!(
             element.local.as_ref(),
             "svg" | "img" | "video" | "canvas" | "iframe" | "embed" | "object"
@@ -136,20 +147,24 @@ fn native_button_intrinsic_content(
         if is_atomic {
             if let Some(style) = style {
                 if let Some(width) = definite_inline_size(style.width, font_size) {
-                    let horizontal_edges = style.padding.left
-                        + style.padding.right
-                        + style.border.left
-                        + style.border.right;
-                    let border_box = if style.box_sizing == crate::BoxSizing::ContentBox {
-                        width + horizontal_edges
-                    } else {
-                        width.max(horizontal_edges)
-                    };
-                    content.atomic_width +=
-                        border_box + style.margin.left.max(0.0) + style.margin.right.max(0.0);
+                    content.atomic_width += outer_width(style, width);
                 }
             }
             return;
+        }
+
+        // A box with a definite width (an icon wrapper such as
+        // `<span style="display:flex;width:24px">`) contributes that outer
+        // width, and its descendants cannot change it. Skipping it left the
+        // button with only its padding, so icon-only buttons collapsed to 0px
+        // of content. `width` does not apply to non-replaced inline boxes.
+        if let Some(style) = style {
+            if !style.ignores_used_box_sizes() {
+                if let Some(width) = definite_inline_size(style.width, font_size) {
+                    content.atomic_width += outer_width(style, width);
+                    return;
+                }
+            }
         }
 
         for child in rendered_children(tree, id) {
@@ -4653,6 +4668,17 @@ impl NonGeometricStyleCache {
         Some(Self::from_sheet(tree, viewport, sheet))
     }
 
+    pub fn new_cold(
+        tree: &DomTree,
+        viewport: (f32, f32),
+        media_type: crate::CssMediaType,
+        cache: &mut crate::css::StylesheetCache,
+    ) -> Self {
+        let sources = document_stylesheet_sources(tree, viewport, media_type);
+        let (sheet, _) = cache.get_or_parse(tree, &sources, viewport, media_type);
+        Self::from_sheet(tree, viewport, sheet)
+    }
+
     fn from_sheet(tree: &DomTree, viewport: (f32, f32), sheet: std::sync::Arc<crate::css::Stylesheet>) -> Self {
         let quirks = !tree.children(tree.document()).iter().any(|node| {
             tree.borrow_node(*node).is_some_and(|node| {
@@ -4762,8 +4788,13 @@ impl NonGeometricStyleCache {
             style.pointer_events_none = Some(pointer_events);
             visibility_hidden = style.visibility_hidden.unwrap_or(visibility_hidden);
             style.computed_visibility_hidden = visibility_hidden;
+            // Layout blockifies the children that generate boxes. A closed
+            // <details> renders only its first <summary>: its other children
+            // are not items even when it is a flex or grid container.
+            let is_item = parent_is_item_container && !style.display_contents
+                && !unrendered_child_of_closed_details(tree, node);
             // Normalize before retaining an ancestor for its next descendant.
-            if root || (parent_is_item_container && !style.display_contents)
+            if root || is_item
                 || style.position == Some(taffy::Position::Absolute) || style.float.is_some()
             {
                 crate::blockify_outer_display(style);
@@ -4779,7 +4810,43 @@ impl NonGeometricStyleCache {
     }
 }
 
+/// Whether `node`'s parent is a closed HTML <details> that leaves it out of
+/// its rendered children: see `rendered_children`.
+#[cfg(feature = "paint")]
+fn unrendered_child_of_closed_details(tree: &DomTree, node: NodeId) -> bool {
+    let Some(parent) = tree.with_node(node, |node| node.parent).flatten() else { return false };
+    let closed_details = tree.with_node(parent, |parent| {
+        parent.as_element().is_some_and(|name| {
+            name.ns.as_ref() == "http://www.w3.org/1999/xhtml" && name.local.as_ref() == "details"
+        }) && parent.get_attribute("open").is_none()
+    }).unwrap_or(false);
+    closed_details && !rendered_children(tree, parent).contains(&node)
+}
+
 /// Read display/visibility without retaining geometry or styles for completed branches.
+#[cfg(feature = "paint")]
+#[doc(hidden)]
+pub fn accessibility_visibility_without_layout(
+    tree: &DomTree,
+    id: NodeId,
+    viewport: (f32, f32),
+    media_type: crate::CssMediaType,
+    cache: &crate::css::StylesheetCache,
+) -> Option<bool> {
+    let sources = document_stylesheet_sources(tree, viewport, media_type);
+    let sheet = cache.get(&sources, viewport, media_type).unwrap_or_else(|| std::sync::Arc::new(
+        crate::css::Stylesheet::parse_for_viewport_and_media(tree, &sources, viewport, media_type),
+    ));
+    let mut cascade = NonGeometricStyleCache::from_sheet(tree, viewport, sheet);
+    let hidden = cascade.resolve_style(tree, id, "visibility")?.computed_visibility_hidden;
+    if cascade.styles.values().any(|style| style.animation_name.is_some()) {
+        return None;
+    }
+    let display_none = cascade.ancestors.get(&id)?.2;
+    Some(!display_none && !hidden)
+}
+
+/// Read display/visibility for every node when a caller needs a full map.
 /// Unsupported cascade dependencies leave the full renderer as the authority.
 #[cfg(feature = "paint")]
 pub fn accessibility_styles_without_layout(
@@ -5578,7 +5645,38 @@ fn layout_dom_once(
                                                 | taffy::FlexDirection::ColumnReverse
                                         ))
                                 })
-                    });
+                    })
+                // CSS Flexbox 9.4 step 11: a stretched item's used cross size
+                // is definite, so percentage heights inside a row flex item
+                // resolve against the line, even under an auto-height row.
+                || styles.get(&id).is_some_and(|style| {
+                    style.height == crate::Dimension::Auto
+                        && !style.display_contents
+                        && !matches!(style.position, Some(taffy::Position::Absolute))
+                        && !style.margin_auto[0]
+                        && !style.margin_auto[2]
+                        && rendered_parent(tree, id)
+                            .and_then(|parent| styles.get(&parent))
+                            .is_some_and(|parent| {
+                                let stretch = |alignment: Option<taffy::AlignItems>| {
+                                    alignment.is_none_or(|alignment| matches!(
+                                        alignment.keyword(),
+                                        taffy::AlignItemsKeyword::Normal
+                                            | taffy::AlignItemsKeyword::Stretch
+                                    ))
+                                };
+                                parent.display == crate::Display::Flex
+                                    && !parent.internal_flex_container
+                                    && matches!(parent.flex_direction, None | Some(
+                                        taffy::FlexDirection::Row
+                                            | taffy::FlexDirection::RowReverse
+                                    ))
+                                    && match style.align_self {
+                                        Some(align_self) => stretch(Some(align_self)),
+                                        None => stretch(parent.align_items),
+                                    }
+                            })
+                });
             let reused_computed_style = fresh_styles
                 .as_ref()
                 .is_some_and(|fresh| !fresh.contains(&id));
@@ -10045,7 +10143,8 @@ pub(crate) fn rendered_children(tree: &DomTree, id: NodeId) -> Vec<NodeId> {
 /// Shadow-root children are parented to the host for layout/paint ancestry;
 /// an assigned light child is parented to its slot; and an unslotted light
 /// child has no rendered parent at all.
-pub(crate) fn rendered_parent(tree: &DomTree, id: NodeId) -> Option<NodeId> {
+#[doc(hidden)]
+pub fn rendered_parent(tree: &DomTree, id: NodeId) -> Option<NodeId> {
     let parent = tree.with_node(id, |node| node.parent)??;
     if let Some(root) = tree.shadow_root_info(parent) {
         return Some(root.host);
@@ -14100,6 +14199,11 @@ fn build_mixed_block(
                     }
                 }
                 let mut atoms: Vec<taffy::NodeId> = Vec::new();
+                let collapse_after_break = matches!(
+                    style.white_space.unwrap_or_default(),
+                    crate::WhiteSpace::Normal | crate::WhiteSpace::NoWrap,
+                );
+                let mut after_break = false;
                 if join_before {
                     atoms.extend(before_leaves.iter().copied());
                     before_pending = false;
@@ -14146,10 +14250,21 @@ fn build_mixed_block(
                             ..Default::default()
                         };
                         atoms.push(taffy_tree.new_leaf(breaker_style).ok()?);
+                        after_break = collapse_after_break;
                     } else {
-                        atoms.extend(build_any(
+                        if after_break && tree.borrow_node(rc).is_some_and(|node| {
+                            matches!(&node.data, obscura_dom::tree::NodeData::Text { contents }
+                                if contents.bytes().all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)))
+                        }) {
+                            continue;
+                        }
+                        let built = build_any(
                             tree, rc, taffy_tree, id_map, words, engine, ifc_items, styles,
-                        ));
+                        );
+                        if !built.is_empty() {
+                            after_break = false;
+                        }
+                        atoms.extend(built);
                     }
                 }
                 if join_after {
@@ -15788,6 +15903,55 @@ mod tests {
 
     #[cfg(feature = "paint")]
     #[test]
+    fn targeted_visibility_preserves_display_and_visibility_inheritance() {
+        let tree = parse_html(r#"<!doctype html><body>
+            <div id=hidden style="display:none"><span id=hidden-child>Hidden</span></div>
+            <div style="visibility:hidden"><span id=visible-child style="visibility:visible">Visible</span></div>
+            <input id=hidden-input type=hidden>
+        </body>"#);
+        let sheets = crate::StylesheetCache::default();
+        for (name, expected) in [
+            ("hidden-child", false), ("visible-child", true), ("hidden-input", false),
+        ] {
+            let id = tree.get_element_by_id(name).unwrap();
+            assert_eq!(accessibility_visibility_without_layout(
+                &tree, id, (400.0, 200.0), crate::CssMediaType::Screen, &sheets,
+            ), Some(expected), "{name}");
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn non_geometric_cssom_blockifies_only_rendered_children_of_details() {
+        let tree = parse_html(r#"<!doctype html><body>
+            <details style="display:flex"><summary id=closed-summary>s</summary><span id=closed-span>a</span><b id=closed-inline-flex style="display:inline-flex">b</b></details>
+            <details style="display:grid"><i id=before-summary>x</i><summary id=grid-summary>s</summary><summary id=second-summary>t</summary></details>
+            <details open style="display:flex"><summary id=open-summary>s</summary><span id=open-span>a</span></details>
+            <div style="display:flex"><span id=plain-item>a</span></div></body>"#);
+        let mut sheets = crate::StylesheetCache::default();
+        let full = crate::prepare_dom_with_dynamic_fonts_and_stylesheet_cache(
+            &tree, (400.0, 200.0), None, &mut crate::RenderResourceCache::default(),
+            &[], &mut sheets,
+        ).unwrap();
+        let mut cache = NonGeometricStyleCache::new(
+            &tree, (400.0, 200.0), crate::CssMediaType::Screen, &sheets,
+        ).unwrap();
+        for (name, display) in [
+            ("closed-summary", "block"), ("closed-span", "inline"), ("closed-inline-flex", "inline-flex"),
+            ("before-summary", "inline"), ("grid-summary", "block"), ("second-summary", "block"),
+            ("open-summary", "block"), ("open-span", "block"), ("plain-item", "block"),
+        ] {
+            let id = tree.get_element_by_id(name).unwrap();
+            let layout = full.computed_style(id).unwrap()["display"].clone();
+            assert_eq!(cache.resolve(&tree, id, "display").unwrap()["display"], layout, "{name}");
+            if name != "second-summary" {
+                assert_eq!(layout, display, "{name}");
+            }
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
     fn non_geometric_cssom_keeps_custom_property_maps_on_the_active_path() {
         let branches = (0..32).map(|i| {
             format!("<section id=branch-{i} style='--local:rgb({i}, 0, 0)'><span id=leaf-{i}>leaf</span><span id=second-{i}>second</span></section>")
@@ -16560,6 +16724,39 @@ mod tests {
             (rect("icon").width - 32.0).abs() < 0.1,
             "the in-flow 16px SVG and horizontal padding must contribute: {:?}",
             rect("icon")
+        );
+    }
+
+    #[test]
+    fn native_button_intrinsic_width_counts_fixed_width_wrappers() {
+        let tree = parse_html(
+            r#"<style>
+                html,body{margin:0}
+                button{font-size:16px;padding:0 8px;border:0}
+                .box{width:24px;height:24px}
+                .inline{width:24px}
+              </style>
+              <button id="block"><div class="box"></div></button>
+              <button id="flex-icon"><span style="display:block"><span style="display:flex;align-items:center"><span class="box" style="display:flex"><svg width="100%" height="100%" viewBox="0 0 22 21"></svg></span></span></span></button>
+              <div style="display:inline-block"><button id="nested" style="display:block"><span style="display:flex"><span class="box" style="display:flex"></span></span></button></div>
+              <button id="inline">ab<span class="inline">cd</span></button>
+              <button id="inline-plain">abcd</button>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 600.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+
+        for id in ["block", "flex-icon", "nested"] {
+            assert!(
+                (rect(id).width - 40.0).abs() < 0.1,
+                "a 24px wrapper plus 16px padding must give 40px, {id}: {:?}",
+                rect(id)
+            );
+        }
+        assert!(
+            (rect("inline").width - rect("inline-plain").width).abs() < 0.1,
+            "width does not apply to a non-replaced inline span: {:?} vs {:?}",
+            rect("inline"),
+            rect("inline-plain")
         );
     }
 
@@ -21588,6 +21785,22 @@ mod tests {
             "A<br><br>B must form three 20px lines: {:?}",
             laid.rects[&consecutive]
         );
+    }
+
+    #[test]
+    fn collapsible_space_after_br_does_not_indent_native_control() {
+        let tree = parse_html(
+            "<form><input type=number><br>\n  <input id=indented type=range><br>\
+             <input id=plain type=range><br>\u{a0}<input id=nbsp type=range><br>\
+             <input id=first type=range> \
+             <input id=second type=range></form>",
+        );
+        let laid = layout_dom(&tree, (800.0, 400.0));
+        let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
+
+        assert_eq!(rect("indented").x, rect("plain").x);
+        assert!(rect("nbsp").x > rect("plain").x);
+        assert!(rect("second").x > rect("first").x + rect("first").width);
     }
 
     #[test]

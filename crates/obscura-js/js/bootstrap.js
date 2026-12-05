@@ -25,6 +25,9 @@ const __obscuraCore = globalThis.Deno.core;
     // Created by later evaluation, input and emulation paths. Register them
     // before the snapshot hide list is captured, just like the other internals.
     '__obscura_await_rejected', '__obscura_click_target',
+    '__obscura_webdriverClear', '__obscura_webdriverClearEligibility',
+    '__obscura_webdriverLinkTextMatches', '__obscura_webdriverElementInfo',
+    '__obscura_wrapNode',
     '__obscura_screen_emulated', '__obscura_screen_w', '__obscura_screen_h',
     '__obscura_viewport_w', '__obscura_viewport_h',
     '__obscura_frameId', '__obscura_parentFrameId', '__obscura_frameWindows',
@@ -150,7 +153,7 @@ let _domMutationEpoch = 0;
 let _treeMutationEpoch = 0;
 const _DOM_MUTATION_COMMANDS = new Set([
   "append_child", "insert_before", "remove_child",
-  "set_attribute", "remove_attribute",
+  "set_attribute", "remove_attribute", "set_attribute_ns", "remove_attribute_ns",
   "set_text_content", "set_inner_html", "set_inner_html_context",
   "set_fragment_html_executable", "document_write", "document_write_close",
 ]);
@@ -802,6 +805,17 @@ const _formValues = globalThis._formValues;
 const _formChecked = globalThis._formChecked;
 const _formIndeterminate = globalThis._formIndeterminate;
 const _domParse = (cmd, a1, a2) => { try { return JSON.parse(_dom(cmd, a1, a2)); } catch { return null; } };
+// Tree walks read a node's links and text once per node. For a node index
+// these go to typed ops; anything else (a shim's id) keeps the command path
+// and its string coercion.
+const _isNodeIndex = (nid) => typeof nid === 'number' && nid === (nid >>> 0);
+const _LINK_COMMANDS = ["parent_node", "first_child", "last_child", "next_sibling", "prev_sibling"];
+const _domLink = (nid, link) => _isNodeIndex(nid)
+  ? __obscuraCore.ops.op_dom_link(nid, link, _realmFrameId)
+  : +_dom(_LINK_COMMANDS[link], nid);
+const _domTextContent = (nid) => _isNodeIndex(nid)
+  ? __obscuraCore.ops.op_dom_text_content(nid, _realmFrameId)
+  : (_domParse("text_content", nid) ?? "");
 const _formStateLoaded = new Set();
 function _loadFormState(nid) {
   if (_formStateLoaded.has(nid)) return;
@@ -3053,7 +3067,7 @@ class Node {
     }
     try { return _documentBase(); } catch (e) { return ""; }
   }
-  get textContent() { return _domParse("text_content", this._nid) ?? ""; }
+  get textContent() { return _domTextContent(this._nid); }
   set textContent(v) {
     const type = this.nodeType;
     if (type === 9 || type === 10) return;
@@ -3090,7 +3104,7 @@ class Node {
   }
   get nodeValue() {
     const t = this.nodeType;
-    if (t === 3 || t === 8) return _domParse("text_content", this._nid) ?? "";
+    if (t === 3 || t === 8) return _domTextContent(this._nid);
     return null;
   }
   set nodeValue(v) {
@@ -3103,7 +3117,7 @@ class Node {
     if (this._shadowParent) return this._shadowParent;
     if (this._treeDetachedExact) return null;
     if (this._treeParentEpoch === _treeMutationEpoch) return this._treeParent;
-    const parent = _wrap(+_dom("parent_node", this._nid));
+    const parent = _wrap(_domLink(this._nid, 0));
     this._treeParent = parent;
     this._treeParentEpoch = _treeMutationEpoch;
     return parent;
@@ -3113,15 +3127,15 @@ class Node {
     const ids = _domParse("child_nodes", this._nid) || [];
     return _nodeList(ids.map(_wrap).filter(Boolean));
   }
-  get firstChild() { return _wrap(+_dom("first_child", this._nid)); }
-  get lastChild() { return _wrap(+_dom("last_child", this._nid)); }
+  get firstChild() { return _wrap(_domLink(this._nid, 1)); }
+  get lastChild() { return _wrap(_domLink(this._nid, 2)); }
   get nextSibling() {
     if (this._shadowParent) {
       const children = this._shadowParent.childNodes;
       const index = children.indexOf(this);
       return index >= 0 ? (children[index + 1] || null) : null;
     }
-    return _wrap(+_dom("next_sibling", this._nid));
+    return _wrap(_domLink(this._nid, 3));
   }
   get previousSibling() {
     if (this._shadowParent) {
@@ -3129,7 +3143,7 @@ class Node {
       const index = children.indexOf(this);
       return index > 0 ? children[index - 1] : null;
     }
-    return _wrap(+_dom("prev_sibling", this._nid));
+    return _wrap(_domLink(this._nid, 4));
   }
   appendChild(node) {
     _requireNodeArgument(node, "appendChild", 1);
@@ -3159,7 +3173,10 @@ class Node {
   }
   contains(o) {
     if (o === this) return true;
-    return o ? _dom("contains", this._nid, o._nid) === "true" : false;
+    if (!o) return false;
+    return _isNodeIndex(this._nid) && _isNodeIndex(o._nid)
+      ? __obscuraCore.ops.op_dom_contains(this._nid, o._nid, _realmFrameId)
+      : _dom("contains", this._nid, o._nid) === "true";
   }
   hasChildNodes() { return _dom("has_child_nodes", this._nid) === "true"; }
   cloneNode(deep) {
@@ -3322,7 +3339,7 @@ class Node {
 }
 class CharacterData extends Node {
   get data() {
-    return _domParse("text_content", this._nid) ?? "";
+    return _domTextContent(this._nid);
   }
   set data(v) {
     const oldValue = _domParse("text_content", this._nid) ?? "";
@@ -4257,14 +4274,14 @@ const _innerTextBlockDisplays = new Set([
   'block', 'flow-root', 'flex', 'grid', 'list-item', 'table', 'table-caption',
 ]);
 
-function _collectInnerText(node, items, inheritedVisibility = 'visible') {
+function _collectInnerText(node, items, inheritedVisibility = 'visible', styleOf = getComputedStyle) {
   if (node.nodeType === 3) {
     if (inheritedVisibility === 'visible') items.push(node.data ?? '');
     return;
   }
   if (node.nodeType !== 1) return;
 
-  const style = getComputedStyle(node);
+  const style = styleOf(node);
   const display = style.display;
   if (display === 'none') return;
   const visibility = style.visibility || inheritedVisibility;
@@ -4277,7 +4294,7 @@ function _collectInnerText(node, items, inheritedVisibility = 'visible') {
     : 0;
   if (breaks) items.push(breaks);
   for (const child of node.childNodes) {
-    _collectInnerText(child, items, visibility);
+    _collectInnerText(child, items, visibility, styleOf);
   }
   if (visibility !== 'visible') return;
   if (display === 'table-cell') items.push('\t');
@@ -4285,10 +4302,10 @@ function _collectInnerText(node, items, inheritedVisibility = 'visible') {
   if (breaks) items.push(breaks);
 }
 
-function _renderedInnerText(element) {
+function _renderedInnerText(element, inheritedVisibility = 'visible', styleOf = getComputedStyle) {
   const items = [];
   for (const child of element.childNodes) {
-    _collectInnerText(child, items);
+    _collectInnerText(child, items, inheritedVisibility, styleOf);
   }
   let result = '';
   let pendingBreaks = 0;
@@ -5111,7 +5128,7 @@ class Element extends Node {
           return opts[i].getAttribute('value') !== null ? opts[i].getAttribute('value') : opts[i].textContent;
         }
       }
-      if (opts.length) return opts[0].getAttribute('value') !== null ? opts[0].getAttribute('value') : opts[0].textContent;
+      if (opts.length && !_selectIsExplicitlyEmpty(this, opts)) return opts[0].getAttribute('value') !== null ? opts[0].getAttribute('value') : opts[0].textContent;
       return '';
     }
     if (_formValues[this._nid] === undefined) _loadFormState(this._nid);
@@ -5160,11 +5177,16 @@ class Element extends Node {
       const wanted = String(v);
       const opts = this.namespaceURI === 'http://www.w3.org/1999/xhtml'
         ? _selectOptions(this) : this.querySelectorAll('option');
+      let matched = false;
       for (let i = 0; i < opts.length; i++) {
         const attrV = opts[i].getAttribute('value');
         const optVal = attrV !== null ? attrV : opts[i].textContent;
-        opts[i].selected = optVal === wanted;
+        const selected = optVal === wanted;
+        opts[i].selected = selected;
+        matched ||= selected;
       }
+      if (matched) _selectExplicitlyEmpty.delete(this);
+      else _selectExplicitlyEmpty.set(this, opts.slice());
       return;
     }
     const value = String(v);
@@ -5672,17 +5694,21 @@ class Element extends Node {
   get selectedIndex() {
     const opts = this.options;
     for (let i = 0; i < opts.length; i++) {
-      if (opts[i].selected || opts[i].hasAttribute('selected')) return i;
+      if (opts[i].selected) return i;
     }
     // Only a single select implicitly selects its first option; a multiple
     // select with nothing chosen idles at -1 like a real browser.
-    return opts.length && !this.hasAttribute('multiple') ? 0 : -1;
+    return opts.length && !this.hasAttribute('multiple') && !_selectIsExplicitlyEmpty(this, opts) ? 0 : -1;
   }
   set selectedIndex(v) {
     const opts = this.options;
+    let selected = false;
     for (let i = 0; i < opts.length; i++) {
       opts[i]._selected = (i === v);
+      selected ||= i === v;
     }
+    if (selected) _selectExplicitlyEmpty.delete(this);
+    else _selectExplicitlyEmpty.set(this, Array.from(opts));
   }
   // Per the HTML spec, the submit() METHOD submits the form WITHOUT firing a
   // cancelable `submit` event: a page's submit listener cannot veto it. Only
@@ -5690,8 +5716,8 @@ class Element extends Node {
   // Conflating the two broke sites whose submit listener preventDefault()s the
   // native submit and then calls form.submit() from a callback (e.g. an
   // invisible-reCAPTCHA data-callback) to actually send the form.
-  submit(submitter) {
-    this._navigateSubmit(submitter);
+  submit() {
+    this._navigateSubmit();
   }
   requestSubmit(submitter) {
     // Per spec, a given submitter must be a submit button owned by this form;
@@ -5736,30 +5762,7 @@ class Element extends Node {
 
       let val;
       if (tag === 'select') {
-        const opts = _selectOptions(f);
-        const multiple = f.hasAttribute('multiple');
-        const chosen = [];
-        let explicit = false;
-        let firstEnabled = null;
-        for (const opt of opts) {
-          explicit ||= opt._selected !== undefined;
-          const parent = opt.parentElement;
-          const disabled = opt.hasAttribute('disabled')
-            || (parent && parent.namespaceURI === 'http://www.w3.org/1999/xhtml'
-                && parent.localName === 'optgroup' && parent.hasAttribute('disabled'));
-          if (!disabled && !firstEnabled) firstEnabled = opt;
-          if (opt.selected) {
-            if (!multiple) chosen.length = 0;
-            chosen.push([opt, disabled]);
-          }
-        }
-        if (!multiple && !chosen.length && !explicit
-            && (parseInt(f.getAttribute('size'), 10) || 0) <= 1 && firstEnabled) {
-          chosen.push([firstEnabled, false]);
-        }
-        for (const [opt, disabled] of chosen) {
-          if (!disabled) pairs.push(enc(name) + '=' + enc(opt.getAttribute('value') ?? opt.textContent));
-        }
+        for (const value of _successfulSelectValues(f)) pairs.push(enc(name) + '=' + enc(value));
         continue;
       } else if (tag === 'textarea') {
         val = f.value || f.textContent || '';
@@ -5770,12 +5773,14 @@ class Element extends Node {
     }
 
     const action = this.getAttribute('action') || '';
-    const method = (this.getAttribute('method') || 'GET').toUpperCase();
+    const method = (submitter?.getAttribute('formmethod') || this.getAttribute('method') || 'GET').toUpperCase();
     const baseUrl = globalThis.location?.href || 'about:blank';
     let targetUrl;
     try { targetUrl = new URL(action, baseUrl).href; } catch(e) { targetUrl = action; }
 
     const encoded = pairs.join('&');
+    const enctype = (submitter?.getAttribute('formenctype') || this.getAttribute('enctype') || '').trim().toLowerCase();
+    const multipart = method === 'POST' && enctype === 'multipart/form-data';
     if (method !== 'POST') {
       const sep = targetUrl.includes('?') ? '&' : '?';
       targetUrl += encoded ? sep + encoded : '';
@@ -5786,13 +5791,22 @@ class Element extends Node {
     if (target && !['_self', '_parent', '_top', '_blank'].includes(target.toLowerCase())) {
       for (const frame of owner.getElementsByTagName('iframe')) {
         if (frame.getAttribute('name') === target && frame.namespaceURI === 'http://www.w3.org/1999/xhtml') {
+          if (multipart) throw new DOMException('Multipart form submission to named frames is not supported.', 'NotSupportedError');
           frame._loadIframeSrc(targetUrl, { method: method === 'POST' ? 'POST' : 'GET', body: method === 'POST' ? encoded : '' });
           return;
         }
       }
     }
+    if (multipart && _realmFrameId) {
+      throw new DOMException('Multipart form submission from frames is not supported.', 'NotSupportedError');
+    }
     if (method === 'POST') {
-      __obscuraCore.ops.op_navigate(targetUrl, 'POST', encoded, _realmFrameId);
+      if (multipart) {
+        const post = _formDataToMultipart(new _nativeFormData(this, submitter ?? undefined));
+        if (!__obscuraCore.ops.op_navigate_post(targetUrl, post.body, 'multipart/form-data; boundary=' + post.boundary, _realmFrameId)) {
+          throw new DOMException('Multipart form submission from frames is not supported.', 'NotSupportedError');
+        }
+      } else __obscuraCore.ops.op_navigate(targetUrl, 'POST', encoded, _realmFrameId);
     } else {
       __obscuraCore.ops.op_navigate(targetUrl, 'GET', '', _realmFrameId);
     }
@@ -8160,6 +8174,9 @@ const _wrapEl = (function _wrapEl(nid) {
 });
 
 globalThis._wrap = _wrap;
+Object.defineProperty(globalThis, '__obscura_wrapNode', {
+  value: _wrap, writable: false, configurable: false,
+});
 globalThis.self = globalThis;
 
 // Match Window's read-only document attribute. Script assignment is ignored in
@@ -8839,6 +8856,8 @@ function _applyScreenSize(w, h, emulated) {
   } else {
     globalThis.screen = new Screen(w, h, w, emulated ? h : h - 40);
   }
+  globalThis.outerWidth = Math.max(w, globalThis.innerWidth);
+  globalThis.outerHeight = Math.max(globalThis.screen.availHeight, globalThis.innerHeight);
 }
 globalThis.__obscura_set_screen_override = function(w, h, emulated) {
   globalThis.__obscura_screen_emulated = !!emulated;
@@ -8977,17 +8996,19 @@ function _formDataToMultipart(fd) {
     chunks.push(bytes);
     length += bytes.byteLength;
   };
+  const lineBreaks = value => String(value).replace(/\r\n|\r|\n/g, '\r\n');
+  const headerValue = value => lineBreaks(value).replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/"/g, '%22');
   const entries = fd._d || [];
   for (let i = 0; i < entries.length; i++) {
     const k = entries[i][0], v = entries[i][1];
     append('--' + bnd + '\r\n');
     if (v != null && typeof v === 'object' && v._bytes != null) {
-      append('Content-Disposition: form-data; name="' + k + '"; filename="' + (v.name || 'blob') + '"\r\n');
+      append('Content-Disposition: form-data; name="' + headerValue(k) + '"; filename="' + headerValue(v.name ?? 'blob') + '"\r\n');
       append('Content-Type: ' + (v.type || 'application/octet-stream') + '\r\n\r\n');
       append(v._bytes);
       append('\r\n');
     } else {
-      append('Content-Disposition: form-data; name="' + k + '"\r\n\r\n' + String(v) + '\r\n');
+      append('Content-Disposition: form-data; name="' + headerValue(k) + '"\r\n\r\n' + lineBreaks(v) + '\r\n');
     }
   }
   append('--' + bnd + '--\r\n');
@@ -9353,7 +9374,10 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
                      || xhr.#responseType === 'json' || xhr.#responseType === 'document';
       // Decoding a multi-megabyte binary body into a string nobody reads is
       // pure waste, and responseText is not defined for the binary types.
-      const text = wantsText ? new TextDecoder().decode(buffer) : '';
+      // JSON parses UTF-8 bytes; text uses the response charset.
+      const text = !wantsText ? '' : xhr.#responseType === 'json'
+        ? new TextDecoder().decode(buffer)
+        : _decodeBodyWithCharset(buffer, resp.headers);
 
       xhr.#responseText = text;
       xhr._setReadyState(3); // LOADING
@@ -12795,6 +12819,7 @@ if (typeof File === "undefined") globalThis.File = class File extends Blob {
   }
   get [Symbol.toStringTag]() { return "File"; }
 };
+const _nativeFile = File;
 // Issue #1232: `typeof FileList` was `undefined`, so apps that reference it
 // while booting crash with a ReferenceError. Not directly constructible,
 // matching Chrome (`new FileList()` throws "Illegal constructor").
@@ -12811,7 +12836,7 @@ function _isFormBlob(v) {
     (v._bytes !== undefined || (typeof Blob === "function" && v instanceof Blob));
 }
 if (typeof FormData === "undefined") globalThis.FormData = class FormData {
-  constructor(form) {
+  constructor(form, submitter) {
     this._d = [];
     // `new FormData(form)` reads the form's current successful controls (the
     // spec's "constructing the entry list"): skip disabled controls, buttons,
@@ -12821,21 +12846,38 @@ if (typeof FormData === "undefined") globalThis.FormData = class FormData {
     if (!isForm) {
       throw new TypeError("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.");
     }
-    if (typeof form.querySelectorAll === "function") {
-      const controls = form.querySelectorAll("input,select,textarea");
-      for (let i = 0; i < controls.length; i++) {
-        const el = controls[i];
-        const name = el.getAttribute ? el.getAttribute("name") : el.name;
-        if (!name || el.disabled) continue;
-        const tag = (el.tagName || "").toLowerCase();
-        const type = (((el.getAttribute && el.getAttribute("type")) || el.type || "")).toLowerCase();
-        if (tag === "input" && (type === "checkbox" || type === "radio")) {
-          if (el.checked) this._d.push([name, el.value != null ? String(el.value) : "on"]);
-          continue;
-        }
-        if (type === "submit" || type === "reset" || type === "button" || type === "image" || type === "file") continue;
-        this._d.push([name, el.value != null ? String(el.value) : ""]);
+    if (submitter !== undefined) {
+      if (!_isSubmitButton(submitter)) throw new TypeError("Failed to construct 'FormData': parameter 2 is not a submit button.");
+      if (submitter.form !== form) throw new DOMException("The submitter is not owned by this form.", "NotFoundError");
+    }
+    const controls = _formControls(form);
+    for (let i = 0; i < controls.length; i++) {
+      const el = controls[i];
+      const name = el.getAttribute ? el.getAttribute("name") : el.name;
+      if (!name || _isActuallyDisabled(el)) continue;
+      const tag = (el.tagName || "").toLowerCase();
+      if (tag !== "input" && tag !== "select" && tag !== "textarea" && tag !== "button") continue;
+      const type = (((el.getAttribute && el.getAttribute("type")) || el.type || "")).toLowerCase();
+      if (tag === "button" || (tag === "input" && (type === "submit" || type === "image"))) {
+        if (el === submitter) this._d.push([name, el.value != null ? String(el.value) : ""]);
+        continue;
       }
+      if (tag === "input" && (type === "checkbox" || type === "radio")) {
+        if (el.checked) this._d.push([name, el.value != null ? String(el.value) : "on"]);
+        continue;
+      }
+      if (tag === "input" && type === "file") {
+        const files = el.files;
+        if (!files.length) this._d.push([name, new _nativeFile([], "", {type: "application/octet-stream"})]);
+        else for (const file of files) this._d.push([name, file]);
+        continue;
+      }
+      if (tag === "select") {
+        for (const value of _successfulSelectValues(el)) this._d.push([name, String(value)]);
+        continue;
+      }
+      if (tag === "input" && (type === "reset" || type === "button")) continue;
+      this._d.push([name, el.value != null ? String(el.value) : ""]);
     }
   }
   append(k, v) { this._d.push([String(k), _isFormBlob(v) ? v : String(v)]); }
@@ -12850,6 +12892,7 @@ if (typeof FormData === "undefined") globalThis.FormData = class FormData {
   forEach(cb) { this._d.forEach(([k, v]) => cb(v, k, this)); }
   [Symbol.iterator]() { return this.entries(); }
 };
+const _nativeFormData = FormData;
 // application/x-www-form-urlencoded serializer: like encodeURIComponent but
 // space -> '+' and also percent-encoding the chars encodeURIComponent leaves
 // bare ( ! ~ ' ( ) ), keeping the form-urlencoded safe set ( * - . _ ).
@@ -14819,6 +14862,107 @@ globalThis.HTMLLabelElement = Element;
 for (const proto of [HTMLInputElement.prototype, HTMLTextAreaElement.prototype]) {
   Object.defineProperty(proto, 'readOnly', { enumerable: true });
 }
+// WebDriver's clear command calls these original methods past page overrides
+// and framework value trackers. The value and scroll internals can still call
+// author-overridden methods; native state is needed if that occurs on real pages.
+const _webdriverInputValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+const _webdriverElementValue = Object.getOwnPropertyDescriptor(Element.prototype, 'value');
+const _webdriverInnerHTML = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
+const _webdriverLocalName = Object.getOwnPropertyDescriptor(Element.prototype, 'localName').get;
+const _webdriverNamespace = Object.getOwnPropertyDescriptor(Element.prototype, 'namespaceURI').get;
+const _webdriverGetAttribute = Element.prototype.getAttribute;
+const _webdriverHasAttribute = Element.prototype.hasAttribute;
+const _webdriverParentNode = Object.getOwnPropertyDescriptor(Node.prototype, 'parentNode').get;
+const _webdriverShadowRoot = ShadowRoot;
+const _webdriverShadowHost = Object.getOwnPropertyDescriptor(ShadowRoot.prototype, 'host').get;
+const _webdriverComputedStyle = globalThis.getComputedStyle;
+const _webdriverWeakMap = WeakMap;
+const _webdriverScroll = Element.prototype._scrollIntoView;
+const _webdriverFocus = Element.prototype.focus;
+const _webdriverBlur = Element.prototype.blur;
+const _webdriverDispatch = Element.prototype.dispatchEvent;
+const _webdriverChangeEvent = Event;
+globalThis.__obscura_webdriverClearEligibility = function(el) {
+  if (_webdriverNamespace.call(el) !== 'http://www.w3.org/1999/xhtml') return 'invalid';
+  const tag = _webdriverLocalName.call(el);
+  if (tag === 'input') {
+    const type = (_webdriverGetAttribute.call(el, 'type') || 'text').toLowerCase();
+    if (/^(checkbox|radio|button|submit|reset|image|hidden)$/.test(type)
+        || _webdriverHasAttribute.call(el, 'readonly') || _isActuallyDisabled(el)) return 'invalid';
+    // shortcut: the DOM setters do not implement these reset algorithms yet.
+    if (type === 'file' || type === 'range' || type === 'color') return 'unsupported';
+    return 'form';
+  }
+  if (tag === 'textarea') {
+    return _webdriverHasAttribute.call(el, 'readonly') || _isActuallyDisabled(el) ? 'invalid' : 'form';
+  }
+  for (let node = el; node && node.nodeType === 1; node = _webdriverParentNode.call(node)) {
+    const editable = _webdriverGetAttribute.call(node, 'contenteditable');
+    if (editable === null) continue;
+    const value = editable.toLowerCase();
+    if (value === '' || value === 'true' || value === 'plaintext-only') return 'content';
+    if (value === 'false') return 'invalid';
+  }
+  return 'invalid';
+};
+Object.defineProperty(globalThis, '__obscura_webdriverClearEligibility', { writable: false, configurable: false });
+globalThis.__obscura_webdriverClear = function(el, kind) {
+  const field = el.localName === 'input' ? _webdriverInputValue : _webdriverElementValue;
+  if (kind === 'form' ? field.get.call(el) === '' : _webdriverInnerHTML.get.call(el) === '') return true;
+  _webdriverScroll.call(el, 'center', 'center', false);
+  _webdriverFocus.call(el);
+  if (kind === 'form') {
+    field.set.call(el, '');
+    _webdriverDispatch.call(el, new _webdriverChangeEvent('change', { bubbles: true }));
+  } else {
+    _webdriverInnerHTML.set.call(el, '');
+  }
+  _webdriverBlur.call(el);
+  return true;
+};
+Object.defineProperty(globalThis, '__obscura_webdriverClear', { writable: false, configurable: false });
+globalThis.__obscura_webdriverLinkTextMatches = function(ids, needle, partial) {
+  const found = [];
+  const displayed = new _webdriverWeakMap();
+  const styleOf = _webdriverComputedStyle;
+  function isRendered(node) {
+    if (!node || node.nodeType !== 1) return true;
+    if (displayed.has(node)) return displayed.get(node);
+    let parent = _webdriverParentNode.call(node);
+    if (parent instanceof _webdriverShadowRoot) parent = _webdriverShadowHost.call(parent);
+    const visible = styleOf(node).display !== 'none' && isRendered(parent);
+    displayed.set(node, visible);
+    return visible;
+  }
+  for (let i = 0; i < ids.length; i++) {
+    if (partial && needle === '') { found.push(i); continue; }
+    const element = _wrapEl(ids[i]);
+    const style = styleOf(element);
+    if (style.display === 'none') {
+      if (!partial && needle === '') found.push(i);
+      continue;
+    }
+    let text = _renderedInnerText(element, style.visibility, styleOf);
+    if (needle !== '' && !(partial ? text.includes(needle) : text.trim() === needle)) continue;
+    if (!isRendered(element)) text = '';
+    if (partial ? text.includes(needle) : text.trim() === needle) found.push(i);
+  }
+  return found;
+};
+Object.defineProperty(globalThis, '__obscura_webdriverLinkTextMatches', { writable: false, configurable: false });
+globalThis.__obscura_webdriverElementInfo = function(nid, property) {
+  if (property !== null) {
+    if (_isXMLDocument(document)) return '';
+    const name = property.startsWith('--') ? property : property.toLowerCase();
+    return _webdriverComputedStyle(_wrapEl(nid)).getPropertyValue(name);
+  }
+  const raw = __obscuraCore.ops.op_layout_geometry(String(nid), _realmFrameId);
+  const rect = raw ? JSON.parse(raw) : { x: 0, y: 0, width: 0, height: 0 };
+  const scroll = JSON.parse(__obscuraCore.ops.op_scroll_offset(_realmFrameId));
+  return { x: rect.x + scroll.x, y: rect.y + scroll.y,
+    width: rect.width, height: rect.height };
+};
+Object.defineProperty(globalThis, '__obscura_webdriverElementInfo', { writable: false, configurable: false });
 // <iframe> needs its own brand: with `HTMLIFrameElement = Element` every
 // element passed `instanceof HTMLIFrameElement`, so style-loader's
 // "insert target is an iframe" branch took `contentDocument.head` of <head>
@@ -15134,6 +15278,14 @@ function _formControlsSnapshot(ids) {
   });
 }
 
+const _selectExplicitlyEmpty = new WeakMap();
+function _selectIsExplicitlyEmpty(select, options) {
+  const previous = _selectExplicitlyEmpty.get(select);
+  if (!previous) return false;
+  if (previous.length === options.length && previous.every((option, i) => option === options[i])) return true;
+  _selectExplicitlyEmpty.delete(select);
+  return false;
+}
 const _selectApply = Reflect.apply;
 const _selectElementRemove = Element.prototype.remove;
 function _selectTagIsValid(nid) {
@@ -15173,6 +15325,30 @@ function _selectOptions(select) {
   const ids = _domParse('select_options', nid);
   if (ids === null) throw new TypeError('Illegal invocation');
   return ids.map(_wrapEl);
+}
+function _successfulSelectValues(select) {
+  const multiple = select.hasAttribute('multiple');
+  const chosen = [];
+  let explicit = false;
+  let firstEnabled = null;
+  for (const opt of _selectOptions(select)) {
+    explicit ||= opt._selected !== undefined;
+    const parent = opt.parentElement;
+    const disabled = opt.hasAttribute('disabled')
+      || (parent && parent.namespaceURI === 'http://www.w3.org/1999/xhtml'
+          && parent.localName === 'optgroup' && parent.hasAttribute('disabled'));
+    if (!disabled && !firstEnabled) firstEnabled = opt;
+    if (opt.selected) {
+      if (!multiple) chosen.length = 0;
+      chosen.push([opt, disabled]);
+    }
+  }
+  if (!multiple && !chosen.length && !explicit
+      && (parseInt(select.getAttribute('size'), 10) || 0) <= 1 && firstEnabled) {
+    chosen.push([firstEnabled, false]);
+  }
+  return chosen.filter(([, disabled]) => !disabled)
+    .map(([opt]) => opt.getAttribute('value') ?? opt.textContent);
 }
 const _selectIndexedSnapshots = new WeakMap();
 function _selectIndexedSnapshot() {
@@ -15621,22 +15797,22 @@ function _tableRowsGetter() {
     return _tableMemberReceiver(this, 'HTMLTableElement', 'rows', 'get').call(this);
   }
   if (_tableRowCollections.has(this)) return _tableRowCollections.get(this);
-  const collection = _createTableCollection(this, 'table_rows');
+  const collection = _createLiveCollection(this, 'table_rows');
   _tableRowCollections.set(this, collection);
   return collection;
 }
-function _createTableCollection(table, op) {
+function _createLiveCollection(owner, source) {
   let epoch = -1;
   let elements = [];
-  function refresh() {
+  const refresh = typeof source === 'function' ? source : function () {
     if (epoch !== _domMutationEpoch) {
-      const ids = _domParse(op, table._nid);
+      const ids = _domParse(source, owner._nid);
       if (ids === null) throw new TypeError('Illegal invocation');
       elements = ids.map(_wrapEl);
       epoch = _domMutationEpoch;
     }
     return elements;
-  }
+  };
   const index = key => typeof key === 'string' && /^(0|[1-9]\d*)$/.test(key)
     && Number(key) < 4294967295;
   const target = Object.create(HTMLCollection.prototype);
@@ -15700,6 +15876,26 @@ function _createTableCollection(table, op) {
   refresh();
   return collection;
 }
+const _selectedOptionsCollections = new WeakMap();
+function _selectedOptionsGetter() {
+  _selectApply(_validateSelect, this, []);
+  let collection = _selectedOptionsCollections.get(this);
+  if (!collection) {
+    collection = _createLiveCollection(this, () => {
+      const options = _selectOptions(this);
+      const selected = options.filter(option => option.selected);
+      if (!selected.length && options.length && !this.hasAttribute('multiple')
+          && !_selectIsExplicitlyEmpty(this, options)) selected.push(options[0]);
+      return selected;
+    });
+    _selectedOptionsCollections.set(this, collection);
+  }
+  return collection;
+}
+Object.defineProperty(HTMLSelectElement.prototype, 'selectedOptions', {
+  get: _selectedOptionsGetter, enumerable: true, configurable: true,
+});
+_markNative(_selectedOptionsGetter);
 Object.defineProperty(HTMLTableElement, 'length', {value: 0, configurable: true});
 Object.defineProperty(_tableRowsGetter, 'name', {value: 'get rows', configurable: true});
 Object.defineProperty(HTMLTableElement.prototype, 'rows', {
@@ -15748,7 +15944,7 @@ function _defineTableGetter(iface, member, op, collection = false, element = fal
     if (foreign) return foreign.call(this);
     if (cache) {
       if (cache.has(this)) return cache.get(this);
-      const value = _createTableCollection(this, op);
+      const value = _createLiveCollection(this, op);
       cache.set(this, value);
       return value;
     }
@@ -20403,7 +20599,8 @@ globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
   // standalone runtime has the same 1x default as Obscura's render surface.
   globalThis.devicePixelRatio = 1;
   globalThis.innerWidth = vw; globalThis.innerHeight = vh;
-  globalThis.outerWidth = sw; globalThis.outerHeight = sh - 40;
+  globalThis.outerWidth = Math.max(sw, vw);
+  globalThis.outerHeight = Math.max(globalThis.screen.availHeight, vh);
 
   var hwValues = globalThis.__obscura_stealth ? [4, 6, 8, 12, 16] : [2, 4, 6, 8, 12, 16];
   globalThis.__obscura_hw = hwValues[Math.floor(_fpRand(400) * hwValues.length)];
