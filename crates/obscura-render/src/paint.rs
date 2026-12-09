@@ -2675,6 +2675,29 @@ impl PreparedRender {
         Some(rect)
     }
 
+    /// Map a viewport point into a replaced element's untransformed content
+    /// box. Its border and padding do not belong to the embedded document.
+    pub fn viewport_to_content_point(
+        &self,
+        id: obscura_dom::tree::NodeId,
+        scroll: &ResolvedScrollState,
+        x: f32,
+        y: f32,
+    ) -> Option<(f32, f32)> {
+        let rect = self.layout.rects.get(&id)?;
+        let style = self.layout.styles.get(&id)?;
+        let movement = scroll.movement_for(id);
+        let inverse = self.layout.transforms.get(&id).copied().unwrap_or_default().inverse()?;
+        let (x, y) = inverse.map_point(x - movement.0, y - movement.1);
+        let x = x - rect.x - style.border.left - style.padding.left;
+        let y = y - rect.y - style.border.top - style.padding.top;
+        let width = rect.width - style.border.left - style.padding.left
+            - style.border.right - style.padding.right;
+        let height = rect.height - style.border.top - style.padding.top
+            - style.border.bottom - style.padding.bottom;
+        (x >= 0.0 && x < width && y >= 0.0 && y < height).then_some((x, y))
+    }
+
     /// Every CSS border-box fragment in the current root viewport. Ordinary
     /// inlines can have one fragment per line; all other boxes expose their
     /// single border box. Keeping this separate from the bounding union is
@@ -7510,6 +7533,20 @@ fn selected_option_label(tree: &DomTree, select: obscura_dom::tree::NodeId) -> O
         }
     }
     first
+}
+
+/// Convert a premultiplied [`tiny_skia::Pixmap`] into straight 8-bit RGBA
+/// pixels. Opaque frames already hold straight RGBA, so skip per-pixel
+/// demultiplication while preserving exact demultiplication for transparent
+/// captures.
+pub fn pixmap_into_rgba(pixmap: tiny_skia::Pixmap) -> (u32, u32, Vec<u8>) {
+    let (width, height) = (pixmap.width(), pixmap.height());
+    let pixels = if pixmap.pixels().iter().all(|pixel| pixel.is_opaque()) {
+        pixmap.take()
+    } else {
+        pixmap.take_demultiplied()
+    };
+    (width, height, pixels)
 }
 
 /// Render `tree` at `viewport` to PNG bytes (RGBA 8-bit). Returns None if the
