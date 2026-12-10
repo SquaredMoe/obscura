@@ -1118,10 +1118,11 @@ impl Page {
             // http://, which only works when the upstream happens to be a
             // Clash-style mixed-mode proxy and breaks plain SOCKS5 servers
             // like `ssh -ND` (#160).
-            let mut client = StealthHttpClient::with_proxy(
+            let mut client = StealthHttpClient::with_proxy_and_platform(
                 context.cookie_jar.clone(),
                 context.proxy_url.as_deref(),
                 context.allow_private_network,
+                context.stealth_platform,
             ).with_user_agent(context.user_agent_override.clone());
             client.allow_file_access = context.allow_file_access;
             Some(Arc::new(client))
@@ -2041,12 +2042,18 @@ impl Page {
 
         #[cfg(feature = "stealth")]
         if self.stealth_client.is_some() {
+            // A --user-agent override names its own OS; the wire hints are
+            // derived from it, so navigator must follow it too.
+            let override_ua = self.context.user_agent_override.as_deref();
+            let p = override_ua
+                .map(obscura_net::StealthPlatform::from_user_agent)
+                .unwrap_or(self.context.stealth_platform);
             rt.set_stealth(true);
-            rt.set_user_agent(self.context.user_agent_override.as_deref().unwrap_or(obscura_net::STEALTH_USER_AGENT));
+            rt.set_user_agent(override_ua.unwrap_or(p.user_agent()));
             rt.set_platform(
-                obscura_net::STEALTH_NAVIGATOR_PLATFORM,
-                obscura_net::STEALTH_UA_PLATFORM,
-                obscura_net::STEALTH_UA_PLATFORM_VERSION,
+                p.navigator_platform(),
+                p.ua_platform(),
+                p.ua_platform_version(),
             );
         } else {
             if let Ok(ua) = self.http_client.user_agent.try_read() {
@@ -2141,7 +2148,10 @@ impl Page {
             .flatten()
         });
         match base_href {
-            Some(href) => doc_url.join(&href).ok(),
+            Some(href) => match doc_url.join(&href) {
+                Ok(base) if base.scheme() != "data" && base.scheme() != "javascript" => Some(base),
+                _ => Some(doc_url.clone()),
+            },
             None => Some(doc_url.clone()),
         }
     }
@@ -3645,24 +3655,30 @@ impl Page {
         self.push_history_entry(url, false);
     }
 
-    pub(crate) fn apply_history_update(&mut self, update: HistoryUpdate) {
-        let HistoryUpdate::Entries { start, index, old_length, truncate_forward, first, urls, .. } = update else { return; };
-        let Some(end) = first.checked_add(urls.len()) else { return; };
+    pub(crate) fn apply_history_update(&mut self, update: HistoryUpdate) -> bool {
+        let HistoryUpdate::Entries { start, index, old_length, truncate_forward, first, urls, .. } = update else { return false; };
+        let Some(end) = first.checked_add(urls.len()) else { return false; };
         let length = if truncate_forward { end } else { old_length };
-        if first > old_length || index >= length || (!truncate_forward && end > old_length) { return; }
-        let current_url = self.url_string();
-        if urls.iter().any(|url| cross_scheme_to_file(&current_url, url)) { return; }
-        if self.history.is_empty() && start == 0 {
-            self.history.push(current_url);
+        if first > old_length || index >= length || (!truncate_forward && end > old_length) { return false; }
+        let Some(current) = self.url.as_ref() else { return false; };
+        if !urls.iter().all(|url| {
+            Url::parse(url).is_ok_and(|target| crate::fork_virtual_url::can_rewrite_document_url(current, &target))
+        }) {
+            return false;
         }
-        let Some(document_end) = start.checked_add(old_length).filter(|&end| end <= self.history.len()) else { return; };
-        let Some(changed_end) = start.checked_add(end) else { return; };
+        let effective_len = if self.history.is_empty() && start == 0 { 1 } else { self.history.len() };
+        let Some(document_end) = start.checked_add(old_length).filter(|&end| end <= effective_len) else { return false; };
+        let Some(changed_end) = start.checked_add(end) else { return false; };
+        if self.history.is_empty() && start == 0 {
+            self.history.push(current.to_string());
+        }
         self.history.splice(start + first..changed_end.min(document_end), urls);
         self.document_history_start = start;
         self.history_index = start + index;
         if truncate_forward {
             self.history.truncate(start + length);
         }
+        true
     }
 
     /// Traverse an entry belonging to the live document without replacing its runtime.

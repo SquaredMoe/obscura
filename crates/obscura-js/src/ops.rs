@@ -4180,6 +4180,24 @@ fn op_runtime_events_enabled(state: &OpState) -> bool {
         .runtime_events_enabled
 }
 
+#[op2(fast)]
+fn op_fingerprint_seed() -> f64 {
+    static SEED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    SEED.get_or_init(|| {
+        match std::env::var("OBSCURA_FINGERPRINT_SEED") {
+            Ok(value) => {
+                if let Ok(seed) = value.trim().parse::<u32>() {
+                    return Some(seed);
+                }
+            }
+            Err(std::env::VarError::NotPresent) => return None,
+            Err(std::env::VarError::NotUnicode(_)) => {}
+        }
+        tracing::warn!("Ignoring invalid OBSCURA_FINGERPRINT_SEED; expected an unsigned 32-bit decimal integer");
+        None
+    }).map_or(-1.0, f64::from)
+}
+
 pub(crate) fn record_uncaught_exception(
     state: &mut ObscuraState,
     error: &deno_core::error::JsError,
@@ -4341,8 +4359,7 @@ fn build_request_client(proxy_url: Option<&str>) -> Result<reqwest::Client, Stri
         .pool_idle_timeout(std::time::Duration::from_secs(300))
         .tcp_keepalive(std::time::Duration::from_secs(60));
     if let Some(proxy) = proxy_url {
-        let p = reqwest::Proxy::all(proxy)
-            .map_err(|e| format!("Invalid op_fetch_url proxy '{}': {}", proxy, e))?;
+        let p = obscura_net::reqwest_proxy(proxy).map_err(|e| e.to_string())?;
         builder = builder.proxy(p);
     }
     builder
@@ -5057,7 +5074,10 @@ async fn fetch_url_inner(
     let body = override_body.unwrap_or(body);
 
     let client = match &http_client {
-        Some(client) => client.request_client().await,
+        Some(client) => client
+            .request_client()
+            .await
+            .map_err(|e| deno_error::JsErrorBox::generic(e.to_string()))?,
         None => {
             cached_request_client(proxy_url.as_deref()).map_err(deno_error::JsErrorBox::generic)?
         }
@@ -9398,6 +9418,7 @@ pub fn build_extension() -> Extension {
         op_cssom_stylesheet_update(),
         op_cssom_stylesheet_clear(),
         op_runtime_events_enabled(),
+        op_fingerprint_seed(),
         op_console_msg(),
         op_report_browser_exception(),
         op_fetch_url(),
