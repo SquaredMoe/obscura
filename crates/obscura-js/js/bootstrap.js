@@ -829,6 +829,14 @@ const _LINK_COMMANDS = ["parent_node", "first_child", "last_child", "next_siblin
 const _domLink = (nid, link) => _isNodeIndex(nid)
   ? __obscuraCore.ops.op_dom_link(nid, link, _realmFrameId)
   : +_dom(_LINK_COMMANDS[link], nid);
+function _elementChildFromEdge(parent, last) {
+  const nid = parent._nid;
+  if (_isNodeIndex(nid) && _nodeCacheGet(nid) === parent)
+    return _wrapEl(+_dom(last ? "last_element_child" : "first_element_child", nid));
+  // Borrowed getters must resolve children in the receiver's realm.
+  const children = parent.children;
+  return children[last ? children.length - 1 : 0] || null;
+}
 const _domTextContent = (nid) => _isNodeIndex(nid)
   ? __obscuraCore.ops.op_dom_text_content(nid, _realmFrameId)
   : (_domParse("text_content", nid) ?? "");
@@ -3066,6 +3074,7 @@ class Node {
   static DOCUMENT_POSITION_CONTAINED_BY = 16;
   static DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = 32;
 
+  #childList;
   constructor(nid) { this._nid = nid; }
   get nodeType() { return +_dom("node_type", this._nid); }
   get nodeName() { return _domParse("node_name", this._nid) || ""; }
@@ -3140,8 +3149,19 @@ class Node {
   }
   get parentElement() { const p = this.parentNode; return p && p.nodeType === 1 ? p : null; }
   get childNodes() {
-    const ids = _domParse("child_nodes", this._nid) || [];
-    return _nodeList(ids.map(_wrap).filter(Boolean));
+    if (#childList in this && this.#childList) return this.#childList;
+    const nid = this._nid;
+    if (_nodeCacheGet(nid) !== this) {
+      const member = _documentRealmMember(this, 'childNodes');
+      if (member) return Reflect.apply(member, this, []);
+    }
+    if (#childList in this) return this.#childList = _newChildNodes(nid);
+    // Indexed platform objects such as selects expose a proxy around the Node.
+    const existing = _childListGet(_proxyChildLists, this);
+    if (existing) return existing;
+    const list = _newChildNodes(nid);
+    _childListSet(_proxyChildLists, this, list);
+    return list;
   }
   get firstChild() { return _wrap(_domLink(this._nid, 1)); }
   get lastChild() { return _wrap(_domLink(this._nid, 2)); }
@@ -3402,7 +3422,18 @@ class CharacterData extends Node {
   }
 }
 
+const _textNodeKey = Symbol();
 class Text extends CharacterData {
+  constructor(data = '', key = undefined) {
+    if (key === _textNodeKey) {
+      super(data);
+      return;
+    }
+    super(+_dom("create_text_node", `${data}`));
+    _seedDetachedTreeState(this);
+    _cache.set(this._nid, this);
+  }
+  get assignedSlot() { return _assignedSlot(this, 'text', 'textAssignedSlot'); }
   get nodeName() { return "#text"; }
   get nodeType() { return 3; }
   get wholeText() { return this.data; }
@@ -3547,11 +3578,17 @@ class DOMStringMap {
 // Extends Text so data/length/textContent/childNodes reuse the working text
 // node machinery; only the type-identifying getters differ.
 class CDATASection extends Text {
+  constructor(nid, key) {
+    if (key !== _textNodeKey) throw new TypeError('Illegal constructor');
+    super(nid, key);
+    _seedDetachedTreeState(this);
+    _cache.set(nid, this);
+  }
   get nodeName() { return "#cdata-section"; }
   get nodeType() { return 4; }
   get nodeValue() { return this.data; }
   set nodeValue(v) { this.data = v; }
-  cloneNode() { return new CDATASection(+_dom("create_text_node", this.data)); }
+  cloneNode() { return _stampNodeDocument(new CDATASection(+_dom("create_text_node", this.data), _textNodeKey), this.ownerDocument); }
 }
 
 // ProcessingInstruction: nodeType 7, nodeName === target. Extends CharacterData
@@ -4372,6 +4409,7 @@ function _elementStyle(element) {
 }
 
 class Element extends Node {
+  get assignedSlot() { return _assignedSlot(this, 'element', 'elementAssignedSlot'); }
   constructor(nid) {
     const entry = _customElementConstructionStack[_customElementConstructionStack.length - 1];
     const matchesUpgrade = entry && new.target === entry.constructor;
@@ -4540,8 +4578,8 @@ class Element extends Node {
     }
   }
   get childElementCount() { return this.children.length; }
-  get firstElementChild() { return this.children[0] || null; }
-  get lastElementChild() { const ch = this.children; return ch[ch.length-1] || null; }
+  get firstElementChild() { return _elementChildFromEdge(this, false); }
+  get lastElementChild() { return _elementChildFromEdge(this, true); }
   get nextElementSibling() { let s = this.nextSibling; while(s && s.nodeType !== 1) s = s.nextSibling; return s; }
   get previousElementSibling() { let s = this.previousSibling; while(s && s.nodeType !== 1) s = s.previousSibling; return s; }
   get classList() {
@@ -7011,7 +7049,7 @@ class Document extends Node {
   }
   createTextNode(t) {
     const nid = +_dom("create_text_node", String(t));
-    const n = new Text(nid);
+    const n = new Text(nid, _textNodeKey);
     _seedDetachedTreeState(n);
     _cache.set(nid, n);
     return _stampNodeDocument(n, this);
@@ -7034,9 +7072,7 @@ class Document extends Node {
       throw new DOMException("CDATA section data must not contain ']]>'", "InvalidCharacterError");
     }
     const nid = +_dom("create_text_node", str);
-    const n = new CDATASection(nid);
-    _seedDetachedTreeState(n);
-    _cache.set(nid, n);
+    const n = new CDATASection(nid, _textNodeKey);
     return _stampNodeDocument(n, this);
   }
   createProcessingInstruction(target, data) {
@@ -7512,8 +7548,8 @@ class DocumentFragment extends Node {
     const ids = _domParse("element_children", this._nid) || [];
     return HTMLCollection._from(ids.map(_wrapEl).filter(Boolean));
   }
-  get firstElementChild() { return this.children[0] || null; }
-  get lastElementChild() { const ch = this.children; return ch[ch.length - 1] || null; }
+  get firstElementChild() { return _elementChildFromEdge(this, false); }
+  get lastElementChild() { return _elementChildFromEdge(this, true); }
   getElementById(id) {
     const needle = String(id);
     const stack = Array.from(this.childNodes || []).reverse();
@@ -8182,7 +8218,7 @@ const _wrap = (function _wrap(nid) {
   const t = +_dom("node_type", nid);
   let n;
   if (t === 1) { const C = _elementClassFor(nid); n = new C(nid, _htmlInterfaceToken); }
-  else if (t === 3) n = new Text(nid);
+  else if (t === 3) n = new Text(nid, _textNodeKey);
   else if (t === 8) n = new Comment(nid);
   else if (t === 9) n = new Document(nid);
   else if (t === 10) {
@@ -10516,21 +10552,22 @@ globalThis.getComputedStyle = (el, pseudo = '') => {
   // width/height from the synthesized bounding rect makes those libraries
   // actually render content.
   const dimensionFor = (name) => {
+    let axis;
+    switch (name) {
+      case 'width': case 'inline-size': case 'client-width': case 'offset-width':
+        axis = 'width';
+        break;
+      case 'height': case 'block-size': case 'client-height': case 'offset-height':
+        axis = 'height';
+        break;
+      default:
+        return null;
+    }
     try {
-      const r = el.getBoundingClientRect && el.getBoundingClientRect();
-      if (!r) return null;
-      switch (name) {
-        case 'width': case 'inline-size':
-          return r.width != null ? `${r.width}px` : null;
-        case 'height': case 'block-size':
-          return r.height != null ? `${r.height}px` : null;
-        case 'client-width': case 'offset-width':
-          return r.width != null ? `${r.width}px` : null;
-        case 'client-height': case 'offset-height':
-          return r.height != null ? `${r.height}px` : null;
-      }
-    } catch (e) {}
-    return null;
+      const rect = el.getBoundingClientRect?.();
+      const value = rect?.[axis];
+      return value != null ? `${value}px` : null;
+    } catch (e) { return null; }
   };
 
   const defaultsKebab = {
@@ -11897,6 +11934,21 @@ function _ioMargins(value) {
 function _ioClipsOverflow(value) {
   return /^(?:auto|clip|hidden|overlay|scroll)$/.test(String(value || ""));
 }
+// Overflow clips only the boxes an ancestor contains. A fixed target is
+// contained by an ancestor that establishes a fixed containing block, an
+// absolute target by a positioned ancestor, and an in-flow target by every
+// ancestor. `containsPositioned` comes from layout's own trigger bitset so the
+// observer cannot disagree with where layout placed the box.
+function _ioEstablishesContainingBlock(style) {
+  if (style.containsPositioned != null) return !!style.containsPositioned;
+  const value = (name) => String(style[name] || "none");
+  return value("transform") !== "none"
+    || value("perspective") !== "none"
+    || value("filter") !== "none"
+    || value("backdropFilter") !== "none"
+    || /(?:paint|layout|strict|content)/.test(value("contain"))
+    || /(?:transform|perspective|filter|contain)/.test(value("willChange"));
+}
 function _ioMeasurements(elements) {
   const measurements = new Map();
   if (!elements.length) return measurements;
@@ -12048,22 +12100,36 @@ globalThis.IntersectionObserver = class IntersectionObserver {
     // exposes offscreen children of nested carousels, virtual lists, and lazy
     // loading viewports. Use each ancestor's padding box, independently by
     // axis, matching Chromium's rectangular overflow clip chain.
+    let position = _ioElementStyle(target, measurements).position;
     let ancestor = target.parentNode || target.host || null;
-    while (inRootTree && ancestor && ancestor !== this._root && ancestor.nodeType !== 9) {
+    while (inRootTree && ancestor && ancestor.nodeType !== 9) {
       if (ancestor instanceof Element) {
         const style = _ioElementStyle(ancestor, measurements);
-        const clipX = _ioClipsOverflow(style.overflowX);
-        const clipY = _ioClipsOverflow(style.overflowY);
-        if (clipX || clipY) {
-          const clip = _ioElementPaddingBox(ancestor, style, measurements);
-          if (clipX) {
-            left = Math.max(left, clip.left);
-            right = Math.min(right, clip.right);
+        const escapes = (position === "fixed" || position === "absolute") &&
+          !_ioEstablishesContainingBlock(style) &&
+          !(position === "absolute" && style.position && style.position !== "static");
+        if (ancestor === this._root) {
+          // The root must be on the containing-block chain. Its padding box
+          // and rootMargin have already been applied in _rootBounds.
+          if (escapes) inRootTree = false;
+          break;
+        }
+        if (!escapes) {
+          const clipX = _ioClipsOverflow(style.overflowX);
+          const clipY = _ioClipsOverflow(style.overflowY);
+          if (clipX || clipY) {
+            const clip = _ioElementPaddingBox(ancestor, style, measurements);
+            if (clipX) {
+              left = Math.max(left, clip.left);
+              right = Math.min(right, clip.right);
+            }
+            if (clipY) {
+              top = Math.max(top, clip.top);
+              bottom = Math.min(bottom, clip.bottom);
+            }
           }
-          if (clipY) {
-            top = Math.max(top, clip.top);
-            bottom = Math.min(bottom, clip.bottom);
-          }
+          // This ancestor can itself be positioned outside an outer clip.
+          position = style.position;
         }
       }
       ancestor = ancestor.parentNode || ancestor.host || null;
@@ -13251,7 +13317,7 @@ globalThis.DOMParser = class DOMParser {
         if (mimeType === "text/html") throw new DOMException("createCDATASection is not supported in HTML documents", "NotSupportedError");
         const s = String(data);
         if (s.indexOf("]]>") !== -1) throw new DOMException("CDATA section data must not contain ']]>'", "InvalidCharacterError");
-        return _stampNodeDocument(new CDATASection(+_dom("create_text_node", s)), docNode);
+        return _stampNodeDocument(new CDATASection(+_dom("create_text_node", s), _textNodeKey), docNode);
       },
       createProcessingInstruction: (target, data) => {
         const t = String(target), s = String(data);
@@ -15056,6 +15122,25 @@ globalThis.HTMLTemplateElement = Element;
 // nested slots with a work list and falls back to a slot's own slottable
 // children. Limits: manual slot assignment (`slotAssignment: "manual"`,
 // `slot.assign()`) assigns nothing (fallback only); no `slotchange` events.
+let _manualSlotHosts;
+function _assignedSlot(receiver, kind, memberName) {
+  if (!receiver || typeof receiver !== 'object') throw new TypeError('Illegal invocation');
+  const nid = receiver._nid;
+  if (_nodeCacheGet(nid) !== receiver) {
+    const member = _documentRealmMember(receiver, memberName);
+    if (member) return Reflect.apply(member, receiver, []);
+    throw new TypeError('Illegal invocation');
+  }
+  const slot = +_dom("assigned_slot", nid, kind);
+  if (slot === -2) throw new TypeError('Illegal invocation');
+  if (slot < 0) return null;
+  if (_manualSlotHosts && _manualSlotHosts.has(_nodeCacheGet(_domLink(nid, 0)))) return null;
+  return _wrap(slot);
+}
+for (const proto of [Element.prototype, Text.prototype]) {
+  Object.defineProperty(proto, 'assignedSlot', {enumerable: true});
+}
+
 function _slotDirectAssigned(slot) {
   const ids = _domParse("assigned_nodes", slot._nid);
   if (ids === null || ids === undefined) return null; // not an HTML slot in a shadow tree
@@ -16175,6 +16260,67 @@ function _nodeList(els) {
   return nl;
 }
 
+// childNodes has stable identity and stays live across native and script edits.
+const _proxyChildLists = new WeakMap();
+const _childListOwner = new WeakMap();
+const _childListGet = Function.prototype.call.bind(WeakMap.prototype.get);
+const _childListSet = Function.prototype.call.bind(WeakMap.prototype.set);
+const _childListIndex = key => typeof key === 'string' && /^(0|[1-9]\d*)$/.test(key) && +key < 4294967295;
+const _emptyChildIds = [];
+// Keep recently traversed sibling lists across recursive walks. The list object
+// retains its owner ID, so an evicted entry can always be read from the tree.
+const _childListSlots = Object.create(null);
+function _childListIds(nid) {
+  if (nid == null) return _emptyChildIds;
+  const generation = __obscuraCore.ops.op_dom_mutation_generation(_realmFrameId);
+  const slot = nid & 63;
+  const entry = _childListSlots[slot];
+  if (entry && entry.nid === nid && entry.generation === generation) return entry.ids;
+  const ids = _domParse("child_nodes", nid) || _emptyChildIds;
+  _childListSlots[slot] = {nid, generation, ids};
+  return ids;
+}
+const _constructChildList = Reflect.construct;
+class _ChildListTarget {
+  #owner;
+  constructor(owner) { this.#owner = owner; }
+  static owner(target) { return target.#owner; }
+}
+const _childListHandler = {
+  get(t, key, receiver) {
+    if (!_childListIndex(key)) return Reflect.get(t, key, receiver);
+    const id = _childListIds(_ChildListTarget.owner(t))[key];
+    return id === undefined ? undefined : _wrap(id);
+  },
+  has(t, key) {
+    return _childListIndex(key) ? +key < _childListIds(_ChildListTarget.owner(t)).length : Reflect.has(t, key);
+  },
+  ownKeys(t) { return _childListIds(_ChildListTarget.owner(t)).map((_, i) => String(i)).concat(Reflect.ownKeys(t)); },
+  getOwnPropertyDescriptor(t, key) {
+    if (!_childListIndex(key)) return Reflect.getOwnPropertyDescriptor(t, key);
+    const id = _childListIds(_ChildListTarget.owner(t))[key];
+    return id === undefined ? undefined :
+      {value: _wrap(id), enumerable: true, configurable: true, writable: false};
+  },
+  set(t, key, value, receiver) {
+    return !_childListIndex(key) && Reflect.set(t, key, value, receiver);
+  },
+  defineProperty(t, key, desc) {
+    return !_childListIndex(key) && Reflect.defineProperty(t, key, desc);
+  },
+  deleteProperty(t, key) {
+    return _childListIndex(key) ? +key >= _childListIds(_ChildListTarget.owner(t)).length : Reflect.deleteProperty(t, key);
+  },
+  preventExtensions() { return false; },
+};
+function _newChildNodes(nid) {
+  const owner = nid ?? null;
+  const target = _constructChildList(_ChildListTarget, [owner], _nativeNodeList);
+  const list = new Proxy(target, _childListHandler);
+  _childListSet(_childListOwner, list, owner);
+  return list;
+}
+
 // Window named access. HTML exposes every element id, plus the name of a
 // small legacy set of HTML elements, as properties of the WindowProxy. V8's
 // global object cannot be replaced with a WindowProxy after snapshot startup,
@@ -16276,10 +16422,17 @@ globalThis.DOMTokenList = DOMTokenList;
 // item(), forEach(), entries/keys/values, and iteration (so spread and for..of
 // work).
 globalThis.NodeList = class NodeList {
-  constructor() { this.length = 0; }
+  length = 0;
+  get length() {
+    const owner = _childListGet(_childListOwner, this);
+    if (owner !== undefined) return _childListIds(owner).length;
+    const own = Object.getOwnPropertyDescriptor(this, 'length');
+    if (own && typeof own.value === 'number') return own.value;
+    throw new TypeError('Illegal invocation');
+  }
   item(i) { i = i >>> 0; return this[i] != null ? this[i] : null; }
   forEach(cb, thisArg) {
-    for (let i = 0; i < this.length; i++) cb.call(thisArg, this[i], i, this);
+    Array.prototype.forEach.call(this, cb, thisArg);
   }
   *[Symbol.iterator]() { for (let i = 0; i < this.length; i++) yield this[i]; }
   *entries() { for (let i = 0; i < this.length; i++) yield [i, this[i]]; }
@@ -16287,6 +16440,7 @@ globalThis.NodeList = class NodeList {
   *values() { for (let i = 0; i < this.length; i++) yield this[i]; }
   get [Symbol.toStringTag]() { return 'NodeList'; }
 };
+const _nativeNodeList = NodeList;
 _markNative(NodeList);
 _markNative(NodeList.prototype.item);
 _markNative(NodeList.prototype.forEach);
@@ -18431,6 +18585,7 @@ Element.prototype.attachShadow = function attachShadow(opts) {
     throw new DOMException('Failed to execute attachShadow on Element: this element does not support attachShadow', 'NotSupportedError');
   }
   const shadow = new ShadowRoot(rootNid, this, opts);
+  if (shadow._slotAssignment === 'manual') (_manualSlotHosts ??= new WeakSet()).add(this);
   _treeMutationEpoch++;
   shadow._treeDetachedExact = false;
   shadow._treeParent = null;
@@ -20743,6 +20898,9 @@ const _documentMembers = Object.freeze(Object.fromEntries([
   }],
   ['dispatchDomEvent', function(event, authorDispatch) { return _domEventDispatch(this, event, authorDispatch); }],
   ['checkVisibility', Element.prototype.checkVisibility],
+  ['elementAssignedSlot', Object.getOwnPropertyDescriptor(Element.prototype, 'assignedSlot').get],
+  ['textAssignedSlot', Object.getOwnPropertyDescriptor(Text.prototype, 'assignedSlot').get],
+  ['childNodes', Object.getOwnPropertyDescriptor(Node.prototype, 'childNodes').get],
   ['elementStyle', function() { return _elementStyle(this); }],
   ['selectOptions', _selectOptionsMember],
   ['formOwner', _formOwnerMember],
@@ -21063,7 +21221,7 @@ if (!globalThis.Attr) {
     // Attributes have no arena node or tree children.
     get parentNode() { return null; }
     get parentElement() { return null; }
-    get childNodes() { return _nodeList([]); }
+    get childNodes() { return super.childNodes; }
     get firstChild() { return null; }
     get lastChild() { return null; }
     get nextSibling() { return null; }

@@ -2855,6 +2855,15 @@ fn op_form_cache_buffer<'s, 'i>(
     }
 }
 
+#[op2(fast)]
+fn op_dom_mutation_generation(state: &OpState, frame_id: u32) -> f64 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        frame_state(state, frame_id).try_borrow().ok()
+            .and_then(|gs| gs.dom.as_ref().map(|dom| dom.mutation_generation() as f64))
+            .unwrap_or(f64::NAN)
+    })).unwrap_or(f64::NAN)
+}
+
 /// `op_dom`'s "parent_node", "first_child", "last_child", "next_sibling" and
 /// "prev_sibling", in that order, for a caller that holds a node index. Tree
 /// walks read these links per node; the generic command path converts three
@@ -3310,29 +3319,9 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
             }
             "null".into()
         }
-        "get_element_by_id" => {
-            // Verify the indexed node is in the live document. The id_index is best-effort:
-            // it only registers nodes at creation time and doesn't update on reparent, so
-            // it can point to a detached clone while the live node is elsewhere in the tree.
-            let doc = dom.document();
-            let nid = dom.get_element_by_id(&arg1);
-            let live = nid.filter(|&n| n != doc && dom.is_inclusive_ancestor(doc, n));
-            match live {
-                Some(n) => n.index().to_string(),
-                None => {
-                    // Fall back to full scan for the live document.
-                    let sel = format!(
-                        "[id=\"{}\"]",
-                        arg1.replace('\\', "\\\\").replace('"', "\\\"")
-                    );
-                    dom.query_selector(&sel)
-                        .ok()
-                        .flatten()
-                        .map(|id| id.index().to_string())
-                        .unwrap_or("-1".into())
-                }
-            }
-        }
+        "get_element_by_id" => dom.document_element_by_id(&arg1)
+            .map(|id| id.index().to_string())
+            .unwrap_or("-1".into()),
         "query_selector" => dom
             .query_selector(&arg1)
             .ok()
@@ -3448,6 +3437,22 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                 .map(|id| id.index() as i32)
                 .collect();
             serde_json::to_string(&ids).unwrap_or("[]".into())
+        }
+        "assigned_slot" => {
+            let node = NodeId::new(arg1.parse::<u32>().unwrap_or(u32::MAX));
+            let valid = dom.with_node(node, |n| match arg2.as_str() {
+                "element" => n.is_element(),
+                "text" => matches!(n.data, NodeData::Text { .. }),
+                _ => false,
+            }).unwrap_or(false);
+            if !valid {
+                return "-2".into();
+            }
+            dom.assigned_slot(node)
+                .filter(|slot| dom.containing_shadow_root(*slot)
+                    .and_then(|root| dom.shadow_root_info(root))
+                    .is_some_and(|info| info.mode == ShadowRootMode::Open))
+                .map_or_else(|| "-1".into(), |slot| slot.index().to_string())
         }
         // Nodes directly assigned to an HTML <slot> (named slot assignment; the
         // first same-name slot in the shadow tree wins). `null` when the node is
@@ -4036,6 +4041,11 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                 .flatten()
                 .unwrap_or_default();
             serde_json::to_string(&val).unwrap_or("\"\"".into())
+        }
+        "first_element_child" | "last_element_child" => {
+            arg1.parse::<u32>().ok()
+                .and_then(|nid| dom.element_child_from_edge(NodeId::new(nid), cmd == "last_element_child"))
+                .map_or_else(|| "-1".into(), |id| id.index().to_string())
         }
         "element_children" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
@@ -9399,6 +9409,7 @@ fn op_frame_name(state: &OpState, context_id: u32, #[string] value: Option<Strin
 pub fn build_extension() -> Extension {
     let mut ops = vec![
         op_dom(),
+        op_dom_mutation_generation(),
         op_dom_link(),
         op_dom_text_content(),
         op_dom_contains(),
@@ -10832,29 +10843,43 @@ fn op_intersection_observer_measurements(state: &OpState, #[string] nids_json: S
             .unwrap_or_else(|_| "[]".to_string());
     };
 
-    let style_value = |snapshot: &std::collections::HashMap<&'static str, String>,
-                       name: &'static str| {
-            snapshot.get(name).cloned().unwrap_or_default()
-        };
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Measurement {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        client_width: f64,
+        client_height: f64,
+        border_top_width: f32,
+        border_left_width: f32,
+        overflow_x: &'static str,
+        overflow_y: &'static str,
+        position: &'static str,
+        contains_positioned: bool,
+    }
     let measurements = nids
         .into_iter()
         .map(|nid| {
             let nid = obscura_dom::tree::NodeId::new(nid);
             let rect = prepared.viewport_rect_with_scroll(nid, scroll)?;
             let (client_width, client_height) = prepared.client_size(nid)?;
-            let snapshot = prepared.computed_style(nid)?;
-            Some(serde_json::json!({
-                "x": rect.x,
-                "y": rect.y,
-                "width": rect.width,
-                "height": rect.height,
-                "clientWidth": client_width,
-                "clientHeight": client_height,
-                "borderTopWidth": style_value(&snapshot, "border-top-width"),
-                "borderLeftWidth": style_value(&snapshot, "border-left-width"),
-                "overflowX": style_value(&snapshot, "overflow-x"),
-                "overflowY": style_value(&snapshot, "overflow-y"),
-            }))
+            let style = prepared.layout().styles.get(&nid)?;
+            let (overflow_x, overflow_y) = style.computed_overflow_names();
+            Some(Measurement {
+                x: rect.x.into(),
+                y: rect.y.into(),
+                width: rect.width.into(),
+                height: rect.height.into(),
+                client_width: client_width.into(),
+                client_height: client_height.into(),
+                border_top_width: style.border.top,
+                border_left_width: style.border.left,
+                overflow_x, overflow_y,
+                position: style.computed_position_name(),
+                contains_positioned: style.establishes_positioning_containing_block(),
+            })
         })
         .collect::<Vec<_>>();
     serde_json::to_string(&measurements).unwrap_or_else(|_| "[]".to_string())
