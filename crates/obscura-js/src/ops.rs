@@ -9146,12 +9146,45 @@ struct DynamicFontFaceInput {
     unicode_range: String,
 }
 
+/// Explicit CSS Font Loading API request, including faces outside document.fonts.
+#[cfg(feature = "render")]
+#[op2]
+async fn op_load_font_face(state: Rc<RefCell<OpState>>, #[string] source: String, #[string] base: String, frame_id: u32) -> bool {
+    let (shared, parent, cancel) = {
+        let state = state.borrow();
+        if frame_id == 0 {
+            (state.borrow::<SharedState>().clone(), None, None)
+        } else {
+            let registry = state.borrow::<Rc<RefCell<RealmStates>>>().borrow();
+            if registry.frame_timers_active(frame_id) != Some(true) { return false; }
+            let Some(shared) = registry.by_frame_id(frame_id) else { return false };
+            let Some(timers) = registry.frame_timers.get(&frame_id) else { return false };
+            (shared, Some(state.borrow::<SharedState>().clone()), Some(timers.cancel.clone()))
+        }
+    };
+    let document = shared.borrow().render_resource_tx.clone();
+    let load = crate::runtime::ObscuraJsRuntime::load_font_face(&shared, parent.as_ref(), &source, &base);
+    match cancel {
+        Some(cancel) => match load.or_cancel(cancel).await {
+            Ok(loaded) => loaded,
+            Err(_) => {
+                let mut state = shared.borrow_mut();
+                if state.render_resource_tx.same_channel(&document) {
+                    crate::runtime::ObscuraJsRuntime::abandon_shared_render_resources(&mut state);
+                }
+                false
+            }
+        },
+        None => load.await,
+    }
+}
+
 /// Replace the native snapshot of `document.fonts`. The JS implementation
 /// remains the source of truth for set semantics; this narrow bridge only
 /// supplies resource descriptors to the render preparation path.
 #[cfg(feature = "render")]
 #[op2(fast)]
-fn op_set_dynamic_fonts(state: &OpState, #[string] registrations: &str) -> bool {
+fn op_set_dynamic_fonts(state: &OpState, #[string] registrations: &str, frame_id: u32) -> bool {
     let Ok(inputs) = serde_json::from_str::<Vec<DynamicFontFaceInput>>(registrations) else {
         return false;
     };
@@ -9185,7 +9218,14 @@ fn op_set_dynamic_fonts(state: &OpState, #[string] registrations: &str) -> bool 
             unicode_range: face.unicode_range,
         })
         .collect::<Vec<_>>();
-    let shared = state.borrow::<SharedState>().clone();
+    let shared = if frame_id == 0 {
+        state.borrow::<SharedState>().clone()
+    } else {
+        let registry = state.borrow::<Rc<RefCell<RealmStates>>>().borrow();
+        if registry.frame_timers_active(frame_id) != Some(true) { return false; }
+        let Some(shared) = registry.by_frame_id(frame_id) else { return false };
+        shared
+    };
     let mut state = shared.borrow_mut();
     if state.dynamic_fonts != fonts {
         state.dynamic_fonts = fonts;
@@ -9494,12 +9534,15 @@ pub fn build_extension() -> Extension {
     #[cfg(feature = "render")]
     {
         ops.push(op_set_dynamic_fonts());
+        ops.push(op_load_font_face());
         ops.push(op_canvas_register_surface());
         ops.push(op_canvas_paint_damage());
         ops.push(op_image_metadata());
         ops.push(op_load_image_metadata());
         ops.push(op_layout_geometry());
         ops.push(op_layout_box_metrics());
+        ops.push(op_layout_offset());
+        ops.push(op_fixed_offset_reference());
         ops.push(op_layout_hit_test());
         ops.push(op_layout_caret());
         ops.push(op_layout_caret_rect());
@@ -10671,6 +10714,104 @@ fn op_layout_box_metrics(state: &OpState, #[string] nid_str: String, frame_id: u
         "offsetHeight": offset_height,
     })
     .to_string()
+}
+
+// Called after the box and its computed fixed position have been resolved.
+#[cfg(feature = "render")]
+#[op2(fast)]
+fn op_fixed_offset_reference(state: &OpState, nid: u32, want_parent: bool, horizontal: bool, frame_id: u32) -> f64 {
+    let shared = frame_state(state, frame_id);
+    let gs = shared.borrow();
+    let absent = if want_parent { -1.0 } else { 0.0 };
+    let (Some(prepared), Some(dom)) = (&gs.prepared_render, &gs.dom) else { return absent };
+    let id = NodeId::new(nid);
+    let layout = prepared.layout();
+    let Some(rect) = layout.rects.get(&id) else { return absent };
+    let coordinate = |r: &obscura_render::Rect| if horizontal { r.x } else { r.y };
+    let viewport_value = if want_parent { -1.0 } else { f64::from(coordinate(rect)) };
+
+    let mut parent = obscura_render::dom::rendered_parent(dom, id);
+    let fixed = prepared.viewport_fixed_nodes();
+    if fixed.contains(&id) && parent.is_none_or(|p| !fixed.contains(&p)) {
+        return viewport_value;
+    }
+
+    let mut position = "fixed";
+    let mut offset = coordinate(rect);
+    for _ in 0..dom.len() {
+        let Some(ancestor) = parent else { break };
+        parent = obscura_render::dom::rendered_parent(dom, ancestor);
+        let (Some(style), Some(reference)) = (layout.styles.get(&ancestor), layout.rects.get(&ancestor)) else { continue };
+        let captures = style.establishes_positioning_containing_block();
+        if position == "fixed" && !captures { continue }
+        let body = dom.with_node(ancestor, |n| n.as_element().is_some_and(|name| tag_name_is(name, "BODY"))).unwrap_or(false);
+        let positioned = style.computed_position_name() != "static";
+        let table_parent = position == "static" && dom.with_node(ancestor, |n| n.as_element()
+            .is_some_and(|name| matches!(name.local.as_ref(), "table" | "td" | "th"))).unwrap_or(false);
+        if !captures && !body && !positioned && !table_parent { continue }
+        let border = if horizontal { style.border.left } else { style.border.top };
+        // When a slot introduces an offset parent outside the child's tree
+        // scope, accumulate that hop in padding-edge coordinates.
+        if dom.has_shadow_roots() && !dom.is_host_including_inclusive_ancestor(ancestor, id) {
+            offset -= border;
+            position = style.computed_position_name();
+            continue;
+        }
+        if want_parent { return f64::from(ancestor.raw()) }
+        let origin = if body && !captures && !positioned {
+            0.0
+        } else if body {
+            coordinate(reference)
+        } else {
+            coordinate(reference) + border
+        };
+        return f64::from(offset - origin);
+    }
+    if want_parent { -1.0 } else { f64::from(offset) }
+}
+
+/// Offset coordinates use the first untransformed fragment. Inline parents
+/// use the border edge, block containers the padding edge, and a static body
+/// that does not position the child the initial containing block.
+#[cfg(feature = "render")]
+#[op2(fast)]
+fn op_layout_offset(state: &OpState, nid: u32, parent: u32, body: bool, horizontal: bool, frame_id: u32) -> f64 {
+    let shared = frame_state(state, frame_id);
+    let mut gs = shared.borrow_mut();
+    sample_live_document_animations(&mut gs);
+    let id = NodeId::new(nid);
+    let Some(prepared) = ensure_prepared_box_metrics(&mut gs, id) else { return 0.0 };
+    let layout = prepared.layout();
+    let first_rect = |id| layout.inline_fragments.get(&id).and_then(|r| r.first())
+        .or_else(|| layout.rects.get(&id));
+    let Some(rect) = first_rect(id) else { return 0.0 };
+    let coordinate = |r: &obscura_render::Rect| if horizontal { r.x } else { r.y };
+    let parent = NodeId::new(parent);
+    let origin = match (layout.styles.get(&parent), first_rect(parent)) {
+        (Some(style), Some(rect)) if body => {
+            let positions_child = style.computed_position_name() != "static"
+                || (style.establishes_positioning_containing_block()
+                    && layout.styles.get(&id).is_some_and(|child| child.computed_position_name() == "absolute"));
+            if positions_child { coordinate(rect) } else { 0.0 }
+        }
+        (Some(style), Some(rect)) => {
+            let inline = style.display == obscura_render::Display::Inline && !style.is_inline_block;
+            let border = if inline { 0.0 } else if horizontal { style.border.left } else { style.border.top };
+            coordinate(rect) + border
+        }
+        _ => 0.0,
+    };
+    let mut offset = coordinate(rect) - origin;
+    if layout.styles.get(&id).is_some_and(|style| style.position_sticky)
+        && ensure_resolved_scroll_for_geometry(&mut gs).is_some()
+    {
+        if let (Some(prepared), Some((_, scroll))) = (&gs.prepared_render, &gs.resolved_scroll) {
+            let (x, y) = prepared.sticky_displacement(id, scroll);
+            let (px, py) = prepared.sticky_displacement(parent, scroll);
+            offset += if horizontal { x - px } else { y - py };
+        }
+    }
+    f64::from(offset)
 }
 
 /// Renderer-backed CSSOM hit test. Returns the native node id or -1 when the
